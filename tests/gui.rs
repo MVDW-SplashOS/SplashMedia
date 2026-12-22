@@ -2,7 +2,7 @@
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use splash_player::{gui, history::History, library, mpris, prefs, ui, web};
+use splash_media::{gui, history::{History, Kind}, lists, playlists::{self, Entry}, library, mpris, prefs, ui, web};
 use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
@@ -24,6 +24,18 @@ fn until(why: &str, f: impl Fn() -> bool) {
         assert!(Instant::now() < end, "never: {why}");
         settle(20);
     }
+}
+
+/// Whether a label in `w` says this.
+fn says(w: &gtk::Widget, text: &str) -> bool {
+    let mut c = w.first_child();
+    while let Some(x) = c {
+        if x.is_visible() && (x.downcast_ref::<gtk::Label>().is_some_and(|l| l.label() == text) || says(&x, text)) {
+            return true;
+        }
+        c = x.next_sibling();
+    }
+    false
 }
 
 fn shot(w: &impl IsA<gtk::Widget>, name: &str) {
@@ -72,20 +84,39 @@ fn serve(file: &Path) -> u16 {
 
 const ACCOUNTS: &str = r#"<node><interface name="com.splashos.Accounts1"><method name="ListAccounts"><arg type="as" direction="out"/></method><method name="GetSession"><arg type="s" direction="in"/><arg type="s" direction="out"/></method><method name="RenewSession"><arg type="s" direction="in"/><arg type="s" direction="in"/></method></interface></node>"#;
 
-/// YouTube, signed in: renews the session with every page.
-const CURL: &str = r#"#!/bin/sh
+/// YouTube, signed in: renews the session with every page, and writes down
+/// what it is asked to change.
+const CURL: &str = r##"#!/bin/sh
 for a; do
-  [ "$last" = --cookie ] && jar=$a
-  [ "$last" = --cookie-jar ] && new=$a
+  case $last in
+    --cookie) jar=$a ;; --cookie-jar) new=$a ;; --data-binary) body=${a#@} ;;
+    --header) case $a in @*) head=${a#@} ;; esac ;;
+  esac
   last=$a
 done
+grep -q SAPISID "$jar" || exit 22
+cp "$jar" "$new"; echo "# renewed" >> "$new"
+page() { echo '<script>ytcfg.set({"SESSION_INDEX":"0","INNERTUBE_CLIENT_VERSION":"2.1"});var ytInitialData = '"$1"';</script>'; }
+video() { echo '{"lockupViewModel":{"contentId":"abcdefghijk","metadata":{"lockupMetadataViewModel":{"title":{"content":"'"$1"'"}}}}}'; }
+listed() { echo '{"playlistVideoRenderer":{"videoId":"abcdefghi_'$1'","setVideoId":"S'$1'","title":{"simpleText":"Video '$1'"},"shortBylineText":{"simpleText":"Somebody"},"lengthText":{"simpleText":"1:0'$1'"}}}'; }
 case $last in
-  */feed/subscriptions) grep -q 'renewed 1' "$jar" || exit 22; title="From a Friend"; echo "renewed 2" | tr -d '\n' > "$new" ;;
-  https://www.youtube.com/) title="For You"; echo "renewed 1" | tr -d '\n' > "$new" ;;
+  https://www.youtube.com/) page '{"contents":['"$(video "For You")"']}' ;;
+  */feed/subscriptions) page '{"contents":['"$(video "From a Friend")"']}' ;;
+  */feed/playlists) page '{"contents":[{"lockupViewModel":{"contentId":"PLone","contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST","metadata":{"lockupMetadataViewModel":{"title":{"content":"My Mix"}}}}}]}' ;;
+  */playlist\?list=PLone) page '{"contents":{"playlistVideoListRenderer":{"contents":['"$(listed 1),$(listed 2)"',{"continuationItemRenderer":{"continuationCommand":{"token":"MORE"}}}]}}}' ;;
+  */youtubei/v1/*)
+    grep -q '^Authorization: SAPISIDHASH [0-9]*_[0-9a-f]*$' "$head" || exit 22
+    method=${last#*/v1/}; method=${method%\?*}
+    echo "$method $(cat "$body")" >> "$HOME/calls"
+    case $method in
+      browse) echo '{"x":{"continuationItems":['"$(listed 3)"']}}' ;;
+      playlist/get_add_to_playlist) echo '{"contents":[{"playlistAddToOptionRenderer":{"playlistId":"PLone","title":{"simpleText":"My Mix"}}}]}' ;;
+      playlist/create) echo '{"playlistId":"PLnew"}' ;;
+      *) echo '{"status":"STATUS_SUCCEEDED"}' ;;
+    esac ;;
   *) exit 6 ;;
 esac
-echo '<script>var ytInitialData = {"contents":[{"lockupViewModel":{"contentId":"abcdefghijk","metadata":{"lockupMetadataViewModel":{"title":{"content":"'"$title"'"}}}}}]};</script>'
-"#;
+"##;
 
 fn main() {
     strict();
@@ -95,7 +126,7 @@ fn main() {
         hook(i);
         std::process::exit(101);
     }));
-    let home = std::env::temp_dir().join(format!("splash-player-home-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("splash-media-home-{}", std::process::id()));
     let (videos, music) = (home.join("Videos"), home.join("Music"));
     std::fs::create_dir_all(&videos).unwrap();
     std::fs::write(home.join("s.srt"), "1\n00:00:00,000 --> 00:01:30,000\nHello from the subtitles\n").unwrap();
@@ -107,13 +138,23 @@ fn main() {
     ffmpeg("-f lavfi -i sine=300:d=70 -metadata title=Song -metadata artist=Singer", &music.join("Band/Record/01 song.flac"));
     ffmpeg("-f lavfi -i sine=500:d=70 -metadata title=Other -metadata artist=Singer", &music.join("Band/Record/02 other.flac"));
     ffmpeg("-f lavfi -i gradients=s=300x300:d=1 -frames:v 1 -update 1", &music.join("Band/Record/cover.jpg"));
+    // pictures: one that is held upright by EXIF, one GTK does not know, one that moves, one that is none
+    let shots = home.join("Pictures");
+    ffmpeg("-f lavfi -i testsrc2=s=600x400:d=1 -frames:v 1 -update 1", &shots.join("Trip/a 1.jpg"));
+    let mut jpeg = std::fs::read(shots.join("Trip/a 1.jpg")).unwrap();
+    jpeg.splice(2..2, *b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+    std::fs::write(shots.join("Trip/a 1.jpg"), jpeg).unwrap();
+    ffmpeg("-f lavfi -i mandelbrot=s=1600x1000 -frames:v 1 -update 1", &shots.join("Trip/a 2.png"));
+    ffmpeg("-f lavfi -i testsrc=s=320x240:r=10:d=1", &shots.join("Trip/a 3.gif"));
+    ffmpeg("-f lavfi -i gradients=s=1200x800:d=1 -frames:v 1 -c:v libwebp", &shots.join("Trip/a 10.webp"));
+    std::fs::write(shots.join("Trip/b.jpg"), "no picture").unwrap();
     std::fs::create_dir_all(home.join(".config")).unwrap();
     std::fs::write(home.join(".config/user-dirs.dirs"), "XDG_VIDEOS_DIR=\"$HOME/Videos\"\nXDG_MUSIC_DIR=\"$HOME/Music\"\nXDG_PICTURES_DIR=\"$HOME/Pictures\"\n").unwrap();
     for (k, v) in [("HOME", ""), ("XDG_CONFIG_HOME", ".config"), ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".data")] {
         std::env::set_var(k, home.join(v));
     }
     adw::init().expect("a display");
-    let app = adw::Application::builder().application_id("com.splashos.Player.Test").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    let app = adw::Application::builder().application_id("com.splashos.Media.Test").flags(gio::ApplicationFlags::NON_UNIQUE).build();
     app.connect_startup(gui::startup);
     app.register(gio::Cancellable::NONE).unwrap();
 
@@ -134,7 +175,7 @@ fn main() {
         glib::timeout_add_local_once(Duration::from_millis(100), move || reply(answer.map(String::into_bytes)));
         None
     });
-    let history = home.join(".data/splash-player/history.json");
+    let history = home.join(".data/splash-media/history.json");
     let make = || {
         let w = gui::Window::new(&app, prefs::read(&prefs::path()), History::open(history.clone()), ask.clone(), &[("ao", "null")]).unwrap();
         w.window.present();
@@ -146,16 +187,64 @@ fn main() {
     let has_class = |c: &str| w.player.controls.child().and_then(|c| c.first_child()).is_some_and(|b| b.has_css_class(c));
 
     // the media centre
-    until("the files are found", || m.videos.n_items() == 2 && m.music.n_items() == 1);
+    until("the files are found", || m.videos.n_items() == 2 && m.music.n_items() == 1 && m.images.n_items() == 5);
     assert_eq!(page(), "home");
     let titles = |s: &gio::ListStore| m.cards(s, 99).iter().map(|c| c.title.clone()).collect::<Vec<_>>();
     assert!(titles(&m.videos).contains(&"film one".to_string()) && titles(&m.music) == ["Record"]);
-    assert!(library::picture(&film).is_some_and(|p| p.exists()));
+    assert!(library::picture(&film, false).is_some_and(|p| p.exists()));
     settle(1200);
     shot(&w.window, "home");
-    m.stack.set_visible_child_name("videos");
+    m.stack.set_visible_child_name("gallery");
     settle(600);
     shot(&w.window, "videos");
+
+    // pictures
+    m.gallery_buttons[2].set_active(true);
+    settle(1200);
+    shot(&w.window, "pictures");
+    let v = w.viewer.clone();
+    let name = || v.title.title().to_string();
+    let card = m.cards(&m.images, 9).into_iter().find(|c| c.title == "a 1").unwrap();
+    w.open_card(&card);
+    until("the picture", || page() == "viewer" && v.canvas.size() == (400.0, 600.0));
+    v.back.emit_clicked();
+    assert_eq!(page(), "home");
+    // from Files: with the others of its folder, in order
+    w.open_files(&[gio::File::for_path(shots.join("Trip/a 1.jpg"))]);
+    until("the picture again", || v.canvas.size() == (400.0, 600.0));
+    assert_eq!((name(), v.title.subtitle().to_string()), ("a 1.jpg".into(), "1 of 5".into()));
+    shot(&w.window, "upright");
+    v.key(gdk::Key::Right);
+    until("the next", || v.canvas.size() == (1600.0, 1000.0) && v.canvas.percent() < 100);
+    settle(200);
+    let fits = v.canvas.percent();
+    v.key(gdk::Key::r);
+    assert!(v.canvas.size() == (1000.0, 1600.0) && v.canvas.percent() < fits);
+    v.key(gdk::Key::_1);
+    assert!(v.canvas.percent() == 100 && !v.canvas.fits());
+    v.zoom(2.0, (50.0, 50.0));
+    assert_eq!(v.percent.label().as_deref(), Some("200%"));
+    v.key(gdk::Key::_0);
+    assert!(v.canvas.fits());
+    shot(&w.window, "viewer");
+    v.key(gdk::Key::Right);
+    until("the moving one", || v.canvas.size() == (320.0, 240.0));
+    v.key(gdk::Key::Right);
+    until("the WebP", || v.canvas.size() == (1200.0, 800.0) && name() == "a 10.webp");
+    v.key(gdk::Key::Right);
+    until("what is no picture", || name() == "b.jpg" && v.canvas.size() == (0.0, 0.0));
+    settle(500);
+    shot(&w.window, "no-picture");
+    v.seconds.set(1);
+    v.slides.set_active(true);
+    until("the slideshow goes round", || name() == "a 1.jpg");
+    v.slides.set_active(false);
+    v.go(4);
+    v.trash();
+    until("it is gone", || !shots.join("Trip/b.jpg").exists() && name() == "a 10.webp");
+    v.back.emit_clicked();
+    let seen = |kind| w.player.history.seen().iter().filter(|e| e.kind == kind).count();
+    assert_eq!(seen(Kind::Picture), 1);
 
     // a video from a card
     let card = m.cards(&m.videos, 9).into_iter().find(|c| c.title == "film one").unwrap();
@@ -170,9 +259,13 @@ fn main() {
     // the picture is really drawn: not one colour
     settle(500);
     let picture = gtk::WidgetPaintable::new(Some(&p.page));
-    let snapshot = gtk::Snapshot::new();
-    picture.snapshot(&snapshot, 640.0, 400.0);
-    let texture = w.window.renderer().unwrap().render_texture(snapshot.to_node().expect("something is drawn"), None);
+    let draw = || {
+        let snapshot = gtk::Snapshot::new();
+        picture.snapshot(&snapshot, 640.0, 400.0);
+        snapshot.to_node()
+    };
+    until("something is drawn", || draw().is_some());
+    let texture = w.window.renderer().unwrap().render_texture(draw().unwrap(), None);
     // larger than it is: mpv scales
     assert!(p.area.height() > 400);
     let mut px = vec![0u8; (texture.width() * texture.height() * 4) as usize];
@@ -222,7 +315,7 @@ fn main() {
     assert_eq!(page(), "home");
     assert!(w.mini.reveals_child() && w.mini_title.label() == "The Test Film" && p.now.borrow().playing);
     m.stack.set_visible_child_name("home");
-    until("continue watching", || m.start.first_child().and_then(|r| r.first_child()).and_downcast::<gtk::Label>().is_some_and(|l| l.label() == "Continue Watching"));
+    until("continue watching", || says(m.start.upcast_ref(), "Continue Watching") && says(m.start.upcast_ref(), "Recently Viewed"));
     settle(700);
     shot(&w.window, "continue");
 
@@ -238,8 +331,55 @@ fn main() {
     until("the other song", || p.now.borrow().title == "Other" && p.now.borrow().last);
     until("two rows", || p.list.row_at_index(1).is_some_and(|r| r.is_selected()) && p.list.row_at_index(2).is_none());
     until("it is heard", || p.position.get() > 1.0);
+    until("its cover", || p.cover.paintable().is_some() && p.now.borrow().picture.ends_with("cover.jpg"));
+    assert!(p.music.is_visible());
     shot(&w.window, "music");
     p.page.set_show_sidebar(false);
+
+    // an album
+    w.show_home();
+    m.stack.set_visible_child_name("gallery");
+    let album = m.cards(&m.music, 9).remove(0);
+    w.open_card(&album);
+    let open = || w.collection.borrow().clone().unwrap();
+    let names = || open().entries.borrow().iter().map(|e| e.title.clone()).collect::<Vec<_>>();
+    until("the songs say who they are", || names() == ["Song", "Other"] && open().about.label() == "2 items · 2:20");
+    settle(500);
+    shot(&w.window, "album");
+    open().list.emit_by_name::<()>("row-activated", &[&open().list.row_at_index(1).unwrap()]);
+    until("the second one", || page() == "player" && p.now.borrow().title == "Other" && p.now.borrow().last && !p.now.borrow().first);
+    until("both in order", || p.tracks_now().0.iter().map(|t| t.uri.clone()).collect::<Vec<_>>() == album.uris);
+    assert_eq!(seen(Kind::Album), 1);
+
+    // playlists on this computer
+    w.show_home();
+    w.nav.pop();
+    m.gallery_buttons[3].set_active(true);
+    settle(300);
+    shot(&w.window, "no-playlists");
+    lists::create(&w, "Evening", false, &album.entries());
+    until("the playlist", || titles(&m.lists) == ["Evening"]);
+    let file = music.join("Playlists/Evening.m3u8");
+    let online = Entry { uri: "https://www.youtube.com/watch?v=abcdefghi_9".into(), title: "A Video".into(), artist: "Somebody".into(), length: 61.0, ..Default::default() };
+    lists::put(&w, &m.store.read(&file).unwrap(), &[online.clone()]);
+    w.open_card(&m.cards(&m.lists, 9)[0]);
+    until("three in it", || names() == ["Song", "Other", "A Video"]);
+    settle(600);
+    shot(&w.window, "playlist");
+    open().shift(2, 0);
+    open().remove(1);
+    let kept = |f: &Path| m.store.read(f).unwrap().entries.iter().map(|e| e.title.clone()).collect::<Vec<_>>();
+    assert_eq!(kept(&file), ["A Video", "Other"]);
+    open().rename("Night");
+    let file = music.join("Playlists/Night.m3u8");
+    assert!(titles(&m.lists) == ["Night"] && kept(&file).len() == 2);
+    let dialog = lists::add_to_playlist(&w, vec![Entry::file(&film)]);
+    settle(400);
+    shot(&w.window, "add");
+    assert!(says(dialog.upcast_ref(), "Night") && !says(dialog.upcast_ref(), "On YouTube"));
+    dialog.force_close();
+    open().delete();
+    until("no playlists", || m.lists.n_items() == 0 && !file.exists());
 
     // signed in, in Settings: YouTube's recommendations
     w.show_home();
@@ -268,8 +408,8 @@ fn main() {
         .build()
         .unwrap();
     let _name = gio::bus_own_name_on_connection(&bus, "com.splashos.Accounts", gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {});
-    session.replace(Some("old".into()));
-    m.stack.set_visible_child_name("youtube");
+    session.replace(Some(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsecret\n".into()));
+    m.stack.set_visible_child_name("online");
     // the user does not let it
     m.read_feeds();
     let status = || m.web_pages.visible_child_name().unwrap().to_string();
@@ -279,19 +419,42 @@ fn main() {
     allowed.set(true);
     m.feed_buttons[0].emit_clicked();
     until("recommendations", || titles(&m.found) == ["For You"]);
-    until("the session is renewed", || session.borrow().as_deref() == Some("renewed 2"));
+    until("the session is renewed", || session.borrow().as_ref().is_some_and(|s| s.matches("# renewed").count() == 3));
     let runtime = glib::user_runtime_dir();
-    until("no cookies are left", || !std::fs::read_dir(&runtime).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with(&format!("splash-player-{}-", std::process::id()))));
+    until("no cookies are left", || !std::fs::read_dir(&runtime).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with(&format!("splash-media-{}-", std::process::id()))));
     settle(300);
     shot(&w.window, "recommended");
     m.feed_buttons[1].emit_clicked();
     assert_eq!(titles(&m.found), ["From a Friend"]);
+    // their playlists there
+    m.feed_buttons[2].emit_clicked();
+    assert_eq!(titles(&m.found), ["My Mix"]);
+    settle(300);
+    shot(&w.window, "online-playlists");
+    w.open_card(&m.cards(&m.found, 9)[0]);
+    until("all of it, in two parts", || names() == ["Video 1", "Video 2", "Video 3"]);
+    let calls = |what: &str| std::fs::read_to_string(home.join("calls")).unwrap_or_default().lines().any(|l| what.split('|').all(|w| l.contains(w)));
+    open().shift(2, 0);
+    until("the move", || calls("browse/edit_playlist|ACTION_MOVE_VIDEO_BEFORE|\"movedSetVideoIdSuccessor\":\"S1\"|\"setVideoId\":\"S3\"|\"playlistId\":\"PLone\""));
+    open().remove(1);
+    until("the removal", || calls("ACTION_REMOVE_VIDEO|\"setVideoId\":\"S1\""));
+    let dialog = lists::add_to_playlist(&w, vec![online.clone()]);
+    until("where it can go", || says(dialog.upcast_ref(), "My Mix") && says(dialog.upcast_ref(), "On YouTube"));
+    settle(300);
+    shot(&w.window, "add-online");
+    dialog.force_close();
+    lists::put(&w, &playlists::Playlist { place: playlists::Place::YouTube("PLone".into()), title: "My Mix".into(), entries: vec![], count: 0, picture: String::new(), editable: true }, &[online.clone()]);
+    until("the video is added", || calls("ACTION_ADD_VIDEO|\"addedVideoId\":\"abcdefghi_9\""));
+    lists::create(&w, "New \"one\"", true, &[online.clone()]);
+    until("the new one", || calls("playlist/create|\"privacyStatus\":\"PRIVATE\"|\"title\":\"New \\\"one\\\"\"|abcdefghi_9"));
+    open().delete();
+    until("the deletion", || calls("playlist/delete|PLone") && w.nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("home"));
     m.stack.set_visible_child_name("home");
     settle(300);
     shot(&w.window, "signed-in");
 
     // YouTube
-    m.stack.set_visible_child_name("youtube");
+    m.stack.set_visible_child_name("online");
     m.look_for("--exec x");
     until("results", || m.found.n_items() == 2);
     assert_eq!(asked.borrow().last().unwrap()[2..], ["--".to_string(), "ytsearch24:--exec x".to_string()]);
@@ -321,7 +484,7 @@ fn main() {
     settle(200);
     let position = History::open(history.clone()).position(&card.uris[0]).unwrap();
     assert!((50.0..60.0).contains(&position), "{position}");
-    drop((p, m));
+    drop((p, m, v));
     let w = make();
     w.play(&card);
     until("it resumes again", || w.player.position.get() > 45.0);
@@ -340,7 +503,7 @@ fn main() {
         let ask = |iface: &str, method: &str, args: Option<glib::Variant>| {
             answer.replace(None);
             let a = answer.clone();
-            bus.call(Some("org.mpris.MediaPlayer2.splashplayer"), "/org/mpris/MediaPlayer2", iface, method, args.as_ref(), None, gio::DBusCallFlags::NONE, 3000, gio::Cancellable::NONE, move |r| {
+            bus.call(Some("org.mpris.MediaPlayer2.splashmedia"), "/org/mpris/MediaPlayer2", iface, method, args.as_ref(), None, gio::DBusCallFlags::NONE, 3000, gio::Cancellable::NONE, move |r| {
                 a.replace(Some(r.expect("an answer")));
             });
             until("D-Bus answers", || answer.borrow().is_some());
@@ -359,7 +522,7 @@ fn main() {
     // a watched film is not offered again; clearing forgets
     w.show_home();
     gtk::prelude::WidgetExt::activate_action(&w.window, "win.clear-history", None).unwrap();
-    assert!(w.player.history.unfinished().is_empty());
+    assert!(w.player.history.unfinished().is_empty() && w.player.history.seen().is_empty());
 
     // narrow
     w.window.set_default_size(360, 600);

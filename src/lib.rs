@@ -2,13 +2,17 @@ pub mod account;
 pub mod gui;
 pub mod history;
 pub mod home;
+pub mod image;
 pub mod library;
+pub mod lists;
 pub mod mpris;
 pub mod mpv;
 pub mod player;
+pub mod playlists;
 pub mod prefs;
 pub mod ui;
 pub mod video;
+pub mod viewer;
 pub mod web;
 
-pub const APP_ID: &str = "com.splashos.Player";
+pub const APP_ID: &str = "com.splashos.Media";

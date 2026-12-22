@@ -4,6 +4,7 @@
 use crate::history::{Entry, History};
 use crate::library;
 use crate::mpv::{Event, Mpv};
+use crate::playlists::Entry as Track;
 use crate::prefs::Prefs;
 use crate::web::{self, Ask};
 use adw::prelude::*;
@@ -54,7 +55,15 @@ pub struct Player {
     pub toasts: adw::ToastOverlay,
     pub actions: gio::SimpleActionGroup,
     title: adw::WindowTitle,
-    music: adw::StatusPage,
+    /// what is shown for music
+    pub music: gtk::Overlay,
+    pub cover: gtk::Picture,
+    backdrop: gtk::Picture,
+    note: gtk::Image,
+    music_title: gtk::Label,
+    music_artist: gtk::Label,
+    /// whose cover it is
+    cover_of: RefCell<String>,
     busy: gtk::Spinner,
     elapsed: gtk::Label,
     left: gtk::Label,
@@ -102,16 +111,30 @@ impl Player {
         let own = prefs.options();
         let mut options = vec![
             ("vo", "libmpv"), ("idle", "yes"), ("keep-open", "yes"), ("ytdl", "no"), ("terminal", "no"), ("osd-level", "0"),
-            ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("sub-auto", "fuzzy"), ("audio-client-name", "Media Player"),
-            ("volume-max", "100"), ("image-display-duration", "inf"), ("screenshot-directory", shots.as_str()), ("screenshot-template", "%F %P"),
+            ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("sub-auto", "fuzzy"), ("audio-client-name", "Media"),
+            ("volume-max", "100"), ("image-display-duration", "inf"), ("audio-display", "no"), ("screenshot-directory", shots.as_str()), ("screenshot-template", "%F %P"),
         ];
         options.extend(own.iter().map(|(k, v)| (*k, v.as_str())));
         options.extend(extra);
         let mpv = Mpv::new(&options)?;
 
         let area = crate::video::new(&mpv);
-        let music = adw::StatusPage::builder().icon_name("audio-x-generic-symbolic").visible(false).build();
-        music.set_can_target(false);
+        let picture = |class: &str| gtk::Picture::builder().content_fit(gtk::ContentFit::Cover).can_shrink(true).css_classes([class]).build();
+        let (cover, backdrop) = (picture("cover-art"), picture("backdrop"));
+        let note = gtk::Image::builder().icon_name("audio-x-generic-symbolic").pixel_size(96).css_classes(["dim-label"]).build();
+        let art = gtk::Overlay::builder().child(&note).overflow(gtk::Overflow::Hidden).css_classes(["art"]).build();
+        art.add_overlay(&cover);
+        // square, and as large as there is room for
+        let square = gtk::AspectFrame::builder().ratio(1.0).obey_child(false).child(&art).vexpand(true).build();
+        let text = |class: &str| gtk::Label::builder().css_classes([class]).ellipsize(pango::EllipsizeMode::End).justify(gtk::Justification::Center).build();
+        let (music_title, music_artist) = (text("title-1"), text("title-4"));
+        let words = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).css_classes(["now-playing"]).build();
+        words.append(&adw::Clamp::builder().maximum_size(420).child(&square).build());
+        music_title.set_margin_top(18);
+        words.append(&music_title);
+        words.append(&music_artist);
+        let music = gtk::Overlay::builder().child(&backdrop).css_classes(["picture"]).overflow(gtk::Overflow::Hidden).visible(false).can_target(false).build();
+        music.add_overlay(&words);
         let busy = gtk::Spinner::builder().width_request(48).height_request(48).halign(gtk::Align::Center).valign(gtk::Align::Center).visible(false).can_target(false).build();
 
         // the bar at the top
@@ -168,6 +191,9 @@ impl Player {
         repeat.append(Some("Repeat _Playlist"), Some("player.repeat-list"));
         repeat.append(Some("S_huffle Playlist"), Some("player.shuffle"));
         more.append_section(None, &repeat);
+        let keep = gio::Menu::new();
+        keep.append(Some("_Add to Playlist…"), Some("win.add-playing"));
+        more.append_section(None, &keep);
         let picture = gio::Menu::new();
         picture.append(Some("Save the P_icture"), Some("player.screenshot"));
         more.append_section(None, &picture);
@@ -199,7 +225,9 @@ impl Player {
         let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
         list.update_property(&[gtk::accessible::Property::Label("Playlist")]);
         let side = adw::ToolbarView::new();
-        side.add_top_bar(&adw::HeaderBar::builder().show_end_title_buttons(false).show_start_title_buttons(false).title_widget(&adw::WindowTitle::new("Playlist", "")).build());
+        let side_bar = adw::HeaderBar::builder().show_end_title_buttons(false).show_start_title_buttons(false).title_widget(&adw::WindowTitle::new("Playing", "")).build();
+        side_bar.pack_end(&gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("Save as Playlist…").action_name("win.save-queue").build());
+        side.add_top_bar(&side_bar);
         side.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&list).build()));
         let page = adw::OverlaySplitView::builder().content(&toasts).sidebar(&side).sidebar_position(gtk::PackType::End).show_sidebar(false).min_sidebar_width(240.0).max_sidebar_width(320.0).build();
         page.bind_property("show-sidebar", &list_button, "active").bidirectional().sync_create().build();
@@ -208,7 +236,7 @@ impl Player {
         let actions = gio::SimpleActionGroup::new();
         page.insert_action_group("player", Some(&actions));
         let p = Rc::new(Player {
-            mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, busy, elapsed, left, previous, next, volume_button, menus,
+            mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
             chapters, prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
         });
         p.history.enabled.set(p.prefs.borrow().resume);
@@ -234,6 +262,39 @@ impl Player {
         self.mpv.command(&["loadfile", first, "replace"]);
         self.add(rest);
         self.poke();
+    }
+
+    /// Plays these, starting with number `at`.
+    pub fn open_tracks(self: &Rc<Self>, tracks: &[Track], at: usize) {
+        let Some(first) = tracks.get(at) else { return };
+        for t in tracks {
+            // mpv knows better what a file is called
+            if t.path().is_none() {
+                self.know(&t.uri, &t.title, &t.art());
+            }
+        }
+        let uris = |t: &[Track]| t.iter().map(|t| t.uri.clone()).collect::<Vec<_>>();
+        self.open(&[first.uri.clone()]);
+        self.add(&uris(&tracks[at + 1..]));
+        // the ones before it go before it
+        for (i, u) in uris(&tracks[..at]).iter().enumerate() {
+            self.mpv.command(&["loadfile", u, "append"]);
+            self.mpv.command(&["playlist-move", &(tracks.len() - at + i).to_string(), &i.to_string()]);
+        }
+    }
+
+    /// What is playing, and what comes with it.
+    pub fn tracks_now(&self) -> (Vec<Track>, Option<usize>) {
+        let v = self.mpv.get("playlist");
+        let all = v.as_array().cloned().unwrap_or_default();
+        let known = self.known.borrow();
+        let tracks = all.iter().map(|e| {
+            let address = uri(e["filename"].as_str().unwrap_or(""));
+            let (title, picture) = known.get(&address).cloned().unwrap_or_default();
+            let title = if title.is_empty() { e["title"].as_str().map_or_else(|| name(&address), String::from) } else { title };
+            Track { uri: address, title, picture, ..Default::default() }
+        }).collect();
+        (tracks, all.iter().position(|e| e["current"] == true))
     }
 
     /// At the end of the playlist.
@@ -332,7 +393,7 @@ impl Player {
         if n.uri.is_empty() || !n.video || n.duration <= 0.0 {
             return;
         }
-        self.history.put(Entry { uri: n.uri.clone(), title: n.title.clone(), position: self.position.get(), duration: n.duration, picture: n.picture.clone() });
+        self.history.put(Entry { uri: n.uri.clone(), title: n.title.clone(), position: self.position.get(), duration: n.duration, picture: n.picture.clone(), ..Default::default() });
     }
 
     // ---- mpv --------------------------------------------------------------
@@ -453,6 +514,8 @@ impl Player {
             }
             "idle-active" if v == Value::Bool(true) => {
                 self.now.replace(Now::default());
+                self.cover_of.take();
+                self.music.set_visible(false);
                 self.position.set(0.0);
                 self.busy.set_visible(false);
                 self.tell();
@@ -528,8 +591,8 @@ impl Player {
         self.play.set_tooltip_text(Some(tip));
         self.previous.set_sensitive(!n.first);
         self.next.set_sensitive(!n.last);
-        self.music.set_title(&glib::markup_escape_text(&n.title));
-        self.music.set_description(Some(&glib::markup_escape_text(&n.artist)));
+        self.music_title.set_label(&n.title);
+        self.music_artist.set_label(&[n.artist.as_str(), n.album.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
         let listeners = self.changed.borrow().clone();
         for f in listeners {
             f(&n);
@@ -582,11 +645,40 @@ impl Player {
             self.state(action, &chosen.to_variant());
         }
         // the cover of a song is a picture, not a video
-        let shown = |cover: bool| all.iter().any(|t| t["type"] == "video" && t["selected"] == true && (t["albumart"] == true || t["image"] == true) == cover);
-        self.now.borrow_mut().video = shown(false);
-        self.music.set_visible(!shown(false) && !shown(true) && self.playing_something());
+        let video = all.iter().any(|t| t["type"] == "video" && t["selected"] == true && t["albumart"] != true);
+        self.now.borrow_mut().video = video;
+        let music = !video && !all.is_empty() && self.playing_something();
+        self.music.set_visible(music);
+        if music {
+            self.show_cover();
+        }
         self.tell();
         self.poke();
+    }
+
+    /// The cover of what is heard, here and in the shell.
+    fn show_cover(self: &Rc<Self>) {
+        let (address, picture) = (self.now.borrow().uri.clone(), self.now.borrow().picture.clone());
+        if self.cover_of.replace(address.clone()) == address {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let a = address.clone();
+            let found = gio::spawn_blocking(move || match gio::File::for_uri(&a).path() {
+                Some(p) => library::picture(&p, false),
+                None => library::download(&picture),
+            }).await.ok().flatten();
+            let Some(p) = me.upgrade().filter(|p| *p.cover_of.borrow() == address) else { return };
+            let t = found.as_ref().and_then(|f| gdk::Texture::from_filename(f).ok());
+            p.cover.set_paintable(t.as_ref());
+            p.backdrop.set_paintable(t.as_ref());
+            p.note.set_visible(t.is_none());
+            if let Some(f) = found.filter(|_| t.is_some() && p.now.borrow().uri == address) {
+                p.now.borrow_mut().picture = gio::File::for_path(f).uri().into();
+                p.tell();
+            }
+        });
     }
 
     fn show_playlist(self: &Rc<Self>, v: &Value) {

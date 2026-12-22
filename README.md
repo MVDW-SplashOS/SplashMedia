@@ -1,36 +1,48 @@
-# Media Player
+# Media
 
-The SplashOS media player and media centre, written in Rust with GTK 4 and
+Videos, music and pictures on SplashOS, written in Rust with GTK 4 and
 libadwaita. It plays with [mpv](https://mpv.io) (libmpv), as Celluloid does,
 so it plays what mpv plays; the window follows GNOME's design.
 
-- **Home**: what you were watching, new videos, your music.
-- **Videos** and **Music** from your Videos and Music folders; albums are
-  folders.
-- **YouTube**: search and watch, through yt-dlp. Nothing is sent before you
-  search. Sign in to Google in Settings, under Accounts, and your
-  recommendations and subscriptions are here and on Home.
-- **Player**: controls that go away by themselves, a playlist beside the
-  picture, subtitles (also from a file you drop on it), audio tracks,
+- **Home**: what you viewed last, the last thing large, to go on with.
+- **Online**: search YouTube and watch, through yt-dlp. Nothing is sent before
+  you search. Sign in to Google in Settings, under Accounts, and your
+  recommendations, subscriptions and playlists are here.
+- **Gallery**: the videos, music and pictures of your folders (an album is a
+  folder), and your playlists.
+- **Playlists**: on this computer, with files and online videos together, or on
+  YouTube. Right-click something for "Add to Playlist…"; drag the rows of a
+  playlist to order it. Those on this computer are `.m3u8` files in
+  `Music/Playlists`, which other players read too. New ones on YouTube are
+  private.
+- **Pictures**: zoom, turn, slideshow, and the other pictures of the folder.
+  PNG, JPEG, TIFF, SVG and moving GIFs by itself, and what ffmpeg knows:
+  WebP, AVIF, HEIC.
+- **Player**: controls that go away by themselves, what comes next beside the
+  picture, the cover for music, subtitles (also from a file you drop on it), audio tracks,
   chapters, speed, repeat, shuffle, pictures of the film.
 - Goes on where you stopped, decodes on the graphics card, and is there for
   the media keys and the shell (MPRIS).
 
 Its settings are in Settings, under Apps.
 
-Not there yet: film posters and descriptions, playlists you can save, telling
-YouTube what you watched.
+Not there yet: film posters and descriptions, telling YouTube what you
+watched, other online sources, changing pictures.
 
 ## The Google account
 
 Google's API gives no recommendations, so this works as in Grayjay: you sign
-in on Google's own page, and Media Player reads youtube.com with that session,
+in on Google's own page, and Media reads youtube.com with that session,
 as a browser does. When YouTube changes its pages, `src/account.rs` has to
 follow. The session comes from SplashOS's accounts service
 (`com.splashos.Accounts`, in SplashSettings), which has only YouTube's cookies.
 Searching and playing do not use them.
 
-| Key | |
+Changing a playlist sends what the scripts of youtube.com send (create, delete,
+add, remove, move, rename); there is no promise from YouTube that this stays
+as it is.
+
+| Playing | |
 |-----|---|
 | Space | play, pause |
 | Left, Right | 10 seconds back, on |
@@ -41,17 +53,31 @@ Searching and playing do not use them.
 | M, C, P | sound off, next subtitles, playlist |
 | `[`, `]` | slower, faster |
 | `,`, `.` | one picture back, on |
+| Ctrl+D | add to a playlist |
+
+| Pictures | |
+|-----|---|
+| Left, Right | the one before, the next |
+| `+`, `-`, wheel | closer, further |
+| 0, 1, double click | whole, its own size |
+| R | turn |
+| F5 | slideshow |
+| Delete | to the Trash |
+| Ctrl+C | copy |
 
 | File | What |
 |------|------|
 | `src/mpv.rs` | libmpv: options, commands, events, drawing |
 | `src/video.rs` | the widget with the picture |
 | `src/player.rs` | the player: controls, playlist, menus |
-| `src/home.rs` | the media centre |
-| `src/library.rs` | the files in Videos and Music, and their pictures |
-| `src/account.rs` | recommendations and subscriptions |
+| `src/home.rs` | the media centre: Home, Online, Gallery |
+| `src/lists.rs` | the page of an album or playlist, adding to playlists |
+| `src/playlists.rs` | the playlist files |
+| `src/viewer.rs`, `src/image.rs` | looking at pictures, reading them |
+| `src/library.rs` | the files in your folders, and their thumbnails |
+| `src/account.rs` | the YouTube account: recommendations, subscriptions, playlists |
 | `src/web.rs` | YouTube, through yt-dlp |
-| `src/history.rs` | where you stopped |
+| `src/history.rs` | what you viewed, and where you stopped |
 | `src/prefs.rs` | the settings |
 | `src/mpris.rs` | media keys and the shell |
 | `src/gui.rs` | the window |
@@ -62,18 +88,20 @@ Searching and playing do not use them.
 cargo build --release
 ```
 
+On Debian: `sudo apt install libgtk-4-dev libadwaita-1-dev libmpv-dev ffmpeg yt-dlp`.
+
 Needs GTK 4.12+, libadwaita 1.5+ and libmpv (mpv 0.37+). On SplashOS that
 libadwaita is [SplashAdwaita](https://github.com/MVDW-SplashOS/SplashAdwaita),
-which the glass of the controls comes from. It runs `ffmpeg` for pictures of
-films, `yt-dlp` and `curl` for YouTube.
+which the glass of the controls comes from. It runs `ffmpeg` and
+`ffprobe` for thumbnails and tags, `yt-dlp` and `curl` for YouTube.
 
 `packaging/` is the SplashBuilder recipe. `.github/workflows/package.yml`
 publishes the source tarball with the vendored crates as `v<version>`. For
 `configuration/upstream-sources.yml`:
 
 ```yaml
-splash_player:
-  url: "https://github.com/MVDW-SplashOS/SplashPlayer/releases/download/v{VERSION}/splash_player-{VERSION}.tar.xz"
+splash_media:
+  url: "https://github.com/MVDW-SplashOS/SplashMedia/releases/download/v{VERSION}/splash_media-{VERSION}.tar.xz"
   subdir: true
 ```
 

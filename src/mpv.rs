@@ -183,7 +183,7 @@ impl Mpv {
                 // an mpv without Lua has no ytdl to switch off
                 let failed = check(mpv_set_option_string(h, c(k).as_ptr(), c(v).as_ptr())).err();
                 if let Some(e) = failed.filter(|_| *k != "ytdl") {
-                    eprintln!("splash-player: mpv option {k}={v}: {e}");
+                    eprintln!("splash-media: mpv option {k}={v}: {e}");
                 }
             }
             if let Err(e) = check(mpv_initialize(h)) {
@@ -253,13 +253,13 @@ impl Mpv {
         let mut p: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
         p.push(std::ptr::null());
         if let Err(e) = check(unsafe { mpv_command_async(self.h, 0, p.as_ptr()) }) {
-            eprintln!("splash-player: mpv {}: {e}", args[0].to_string_lossy());
+            eprintln!("splash-media: mpv {}: {e}", args[0].to_string_lossy());
         }
     }
 
     pub fn set(&self, name: &str, value: &str) {
         if let Err(e) = check(unsafe { mpv_set_property_string(self.h, c(name).as_ptr(), c(value).as_ptr()) }) {
-            eprintln!("splash-player: mpv {name}={value}: {e}");
+            eprintln!("splash-media: mpv {name}={value}: {e}");
         }
     }
 

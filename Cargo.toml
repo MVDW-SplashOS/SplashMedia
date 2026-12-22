@@ -1,17 +1,17 @@
 [package]
-name = "splash-player"
+name = "splash-media"
 version = "0.1.0"
 edition = "2021"
-description = "The SplashOS media player and media centre"
+description = "The SplashOS media centre: videos, music and pictures"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/MVDW-SplashOS/SplashPlayer"
+repository = "https://github.com/MVDW-SplashOS/SplashMedia"
 
 [lib]
-name = "splash_player"
+name = "splash_media"
 path = "src/lib.rs"
 
 [[bin]]
-name = "splash-player"
+name = "splash-media"
 path = "src/main.rs"
 
 # GTK must own the main thread: the GUI tests bring their own main()

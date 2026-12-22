@@ -1,15 +1,20 @@
-//! The window: the media centre and the player, one at a time.
+//! The window: the media centre, the player and the picture viewer, one at a
+//! time.
 
 use crate::history::History;
-use crate::home::{Card, Home};
+use crate::home::{Card, Hands, Home, What};
+use crate::library::{self, Kind};
+use crate::lists::{self, Collection};
 use crate::player::Player;
 use crate::prefs::{self, Prefs};
 use crate::ui::{self, Settings};
+use crate::viewer::Viewer;
 use crate::web::{self, Ask};
 use crate::{mpris, APP_ID};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 pub struct Window {
@@ -17,6 +22,11 @@ pub struct Window {
     pub pages: gtk::Stack,
     pub home: Rc<Home>,
     pub player: Rc<Player>,
+    pub viewer: Rc<Viewer>,
+    /// the media centre, and albums and playlists over it
+    pub nav: adw::NavigationView,
+    pub collection: RefCell<Option<Rc<Collection>>>,
+    toasts: adw::ToastOverlay,
     /// what plays while the media centre is shown
     pub mini: gtk::Revealer,
     pub mini_title: gtk::Label,
@@ -35,7 +45,7 @@ thread_local! {
 
 pub fn startup(app: &adw::Application) {
     ui::style(include_str!("style.css"));
-    ui::about(app, APP_ID, "Media Player");
+    ui::about(app, APP_ID, "Media");
 }
 
 /// The one window; made when there is none.
@@ -44,7 +54,7 @@ pub fn activate(app: &adw::Application) -> Option<Rc<Window>> {
         w.window.present();
         return Some(w);
     }
-    let history = History::open(glib::user_data_dir().join("splash-player/history.json"));
+    let history = History::open(glib::user_data_dir().join("splash-media/history.json"));
     match Window::new(app, prefs::read(&prefs::path()), history, web::yt_dlp(), &[]) {
         Ok(w) => {
             w.window.present();
@@ -60,14 +70,14 @@ pub fn activate(app: &adw::Application) -> Option<Rc<Window>> {
             let me = Rc::downgrade(&w);
             w.watch.replace(prefs::watch(move |p| {
                 if let Some(w) = me.upgrade() {
-                    w.player.set_prefs(p);
+                    w.set_prefs(p);
                 }
             }));
             WINDOW.set(Some(w.clone()));
             Some(w)
         }
         Err(e) => {
-            eprintln!("splash-player: {e}");
+            eprintln!("splash-media: {e}");
             None
         }
     }
@@ -75,35 +85,46 @@ pub fn activate(app: &adw::Application) -> Option<Rc<Window>> {
 
 pub fn open(app: &adw::Application, files: &[gio::File]) {
     if let Some(w) = activate(app) {
-        w.player.open_files(files);
-        w.show_player();
+        w.open_files(files);
     }
 }
 
 impl Window {
     /// `extra`: options for mpv (the tests have no sound card).
     pub fn new(app: &adw::Application, prefs: Prefs, history: History, ask: Ask, extra: &[(&str, &str)]) -> Result<Rc<Window>, String> {
-        let settings = Settings::open("splash-player");
+        let settings = Settings::open("splash-media");
         let history = Rc::new(history);
+        let slideshow = prefs.slideshow as u32;
         let player = Player::new(prefs, history.clone(), ask.clone(), extra)?;
         player.mpv.set("volume", &settings.int("volume", 100).clamp(0, 100).to_string());
 
         let slot: Rc<RefCell<std::rc::Weak<Window>>> = Rc::default();
         let s = slot.clone();
-        let home = Home::new(history, ask, move |c| {
-            if let Some(w) = s.borrow().upgrade() {
-                w.play(c);
-            }
-        });
+        let m = slot.clone();
+        let hands = Hands {
+            open: Box::new(move |c| {
+                if let Some(w) = s.borrow().upgrade() {
+                    w.open_card(c);
+                }
+            }),
+            menu: Box::new(move |c, over, x, y| {
+                if let Some(w) = m.borrow().upgrade() {
+                    w.card_menu(c, over, x, y);
+                }
+            }),
+        };
+        let home = Home::new(history, ask, hands);
+        let viewer = Viewer::new();
+        viewer.seconds.set(slideshow);
         let menu = gio::Menu::new();
         let first = gio::Menu::new();
         first.append(Some("_Open…"), Some("win.open"));
         first.append(Some("Open _Address…"), Some("win.address"));
         menu.append_section(None, &first);
         let second = gio::Menu::new();
-        second.append(Some("_Clear Watch History"), Some("win.clear-history"));
+        second.append(Some("_Clear History"), Some("win.clear-history"));
         second.append(Some("_Settings"), Some("win.settings"));
-        second.append(Some("_About Media Player"), Some("app.about"));
+        second.append(Some("_About Media"), Some("app.about"));
         menu.append_section(None, &second);
         home.header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Main Menu").primary(true).build());
 
@@ -119,23 +140,31 @@ impl Window {
         bar.append(&mini_play);
         bar.append(&mini_stop);
         let mini = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideUp).child(&bar).build();
-        home.page.add_bottom_bar(&mini);
+        let nav = adw::NavigationView::new();
+        nav.add(&adw::NavigationPage::builder().title("Media").tag("home").child(&home.page).build());
+        // below albums and playlists too
+        let centre = adw::ToolbarView::new();
+        centre.set_content(Some(&nav));
+        centre.add_bottom_bar(&mini);
 
         let pages = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).build();
-        pages.add_named(&home.page, Some("home"));
+        pages.add_named(&centre, Some("home"));
         pages.add_named(&player.page, Some("player"));
-        let window = adw::ApplicationWindow::builder().application(app).title("Media Player").width_request(360).height_request(294).content(&pages).build();
+        pages.add_named(&viewer.page, Some("viewer"));
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&pages));
+        let window = adw::ApplicationWindow::builder().application(app).title("Media").width_request(360).height_request(294).content(&toasts).build();
         window.set_default_size(settings.int("width", 1040), settings.int("height", 700));
         // tabs below on a narrow window
         let below = adw::ViewSwitcherBar::builder().stack(&home.stack).build();
         home.page.add_bottom_bar(&below);
         let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(adw::BreakpointConditionLengthType::MaxWidth, 620.0, adw::LengthUnit::Sp));
         narrow.add_setter(&below, "reveal", Some(&true.to_value()));
-        narrow.add_setter(&home.header, "title-widget", Some(&adw::WindowTitle::new("Media Player", "").to_value()));
+        narrow.add_setter(&home.header, "title-widget", Some(&adw::WindowTitle::new("Media", "").to_value()));
         narrow.add_setter(&player.page, "collapsed", Some(&true.to_value()));
         window.add_breakpoint(narrow);
 
-        let w = Rc::new(Window { window, pages, home, player, mini, mini_title, settings: RefCell::new(settings), fitted: Cell::new(false), had: Cell::new(false), awake: Cell::new(0), watch: RefCell::default() });
+        let w = Rc::new(Window { window, pages, home, player, viewer, nav, collection: RefCell::default(), toasts, mini, mini_title, settings: RefCell::new(settings), fitted: Cell::new(false), had: Cell::new(false), awake: Cell::new(0), watch: RefCell::default() });
         slot.replace(Rc::downgrade(&w));
         w.actions(app);
         w.wire(app);
@@ -170,7 +199,133 @@ impl Window {
         self.show_player();
     }
 
+    fn set_prefs(&self, p: Prefs) {
+        self.viewer.seconds.set(p.slideshow as u32);
+        self.player.set_prefs(p);
+    }
+
+    pub fn say(&self, text: &str) {
+        self.toasts.add_toast(adw::Toast::builder().title(glib::markup_escape_text(text)).build());
+    }
+
+    /// What a click on a card does.
+    pub fn open_card(self: &Rc<Self>, c: &Card) {
+        match &c.what {
+            What::Play => self.play(c),
+            What::Album(_) | What::List(_) => {
+                let l = Collection::open(self, c);
+                self.nav.push(&l.page);
+                self.collection.replace(Some(l));
+            }
+            What::Picture => {
+                let Some(path) = c.uris.first().and_then(|u| gio::File::for_uri(u).path()) else { return };
+                // on with the others that are shown with it
+                let all: Vec<PathBuf> = self.home.cards(&self.home.images, usize::MAX).iter().flat_map(|c| &c.uris).filter_map(|u| gio::File::for_uri(u).path()).collect();
+                match all.iter().position(|p| *p == path) {
+                    Some(at) => self.view(all, at),
+                    None => self.view_with_folder(path),
+                }
+            }
+        }
+    }
+
+    fn card_menu(self: &Rc<Self>, c: &Card, over: &gtk::Widget, x: f64, y: f64) {
+        let menu = gio::Menu::new();
+        let actions = gio::SimpleActionGroup::new();
+        let add = |name: &str, label: &str, f: fn(&Rc<Window>, &Card)| {
+            menu.append(Some(label), Some(&format!("card.{name}")));
+            let a = gio::SimpleAction::new(name, None);
+            let (me, c) = (Rc::downgrade(self), c.clone());
+            a.connect_activate(move |_, _| {
+                // when the menu is gone: the card may go too
+                let (me, c) = (me.clone(), c.clone());
+                glib::idle_add_local_once(move || {
+                    if let Some(w) = me.upgrade() {
+                        f(&w, &c);
+                    }
+                });
+            });
+            actions.add_action(&a);
+        };
+        add("open", if c.what == What::Play { "_Play" } else { "_Open" }, |w, c| w.open_card(c));
+        if !c.entries().is_empty() {
+            add("add", "_Add to Playlist…", |w, c| {
+                lists::add_to_playlist(w, c.entries());
+            });
+        }
+        let known = |c: &Card| c.remembered().map(|e| e.uri).or_else(|| c.uris.first().cloned()).unwrap_or_default();
+        let uri = known(c);
+        let h = &self.player.history;
+        if h.unfinished().iter().chain(&h.seen()).any(|e| e.uri == uri) {
+            add("forget", "_Remove from History", |w, c| {
+                let uri = c.remembered().map(|e| e.uri).or_else(|| c.uris.first().cloned()).unwrap_or_default();
+                w.player.history.forget(&uri);
+                w.home.refresh();
+            });
+        }
+        over.insert_action_group("card", Some(&actions));
+        let p = gtk::PopoverMenu::from_model(Some(&menu));
+        p.set_parent(over);
+        p.set_has_arrow(false);
+        p.set_halign(gtk::Align::Start);
+        p.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        p.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        p.popup();
+    }
+
+    /// Shows pictures, starting with number `at`.
+    pub fn view(&self, files: Vec<PathBuf>, at: usize) {
+        let Some(path) = files.get(at) else { return };
+        let card = Card { what: What::Picture, title: library::title(path), subtitle: String::new(), source: crate::home::Source::File(path.clone()), uris: vec![gio::File::for_path(path).uri().into()], progress: 0.0, length: String::new(), square: false };
+        if let Some(e) = card.remembered() {
+            self.player.history.put(e);
+        }
+        // a video does not go on unseen; music does
+        if self.player.now.borrow().video && self.player.now.borrow().playing {
+            self.player.toggle();
+        }
+        self.pages.set_visible_child_name("viewer");
+        self.viewer.open(files, at);
+        self.show_mini();
+    }
+
+    fn view_with_folder(&self, path: PathBuf) {
+        let mut all = path.parent().map(|d| library::images(d, false)).unwrap_or_default();
+        let at = all.iter().position(|p| *p == path).unwrap_or_else(|| {
+            all = vec![path];
+            0
+        });
+        self.view(all, at);
+    }
+
+    /// Files and folders someone chose or dropped.
+    pub fn open_files(self: &Rc<Self>, files: &[gio::File]) {
+        let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+        let picture = |p: &PathBuf| match library::kind(p) {
+            Some(k) => k == Kind::Image,
+            // without an ending: what it looks like
+            None => p.is_file() && gio::File::for_path(p).query_info("standard::content-type", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE).ok().and_then(|i| i.content_type()).is_some_and(|t| t.starts_with("image/")),
+        };
+        match paths.as_slice() {
+            [one] if picture(one) => return self.view_with_folder(one.clone()),
+            [dir] if dir.is_dir() && library::files(dir).is_empty() => {
+                let all = library::images(dir, true);
+                if !all.is_empty() {
+                    return self.view(all, 0);
+                }
+            }
+            [_, _, ..] if paths.len() == files.len() && paths.iter().all(picture) => return self.view(paths, 0),
+            _ => {}
+        }
+        self.player.open_files(files);
+        self.show_player();
+    }
+
     pub fn show_player(&self) {
+        self.viewer.leave();
         self.pages.set_visible_child_name("player");
         self.show_mini();
         self.player.area.grab_focus();
@@ -179,6 +334,7 @@ impl Window {
 
     pub fn show_home(&self) {
         self.window.unfullscreen();
+        self.viewer.leave();
         self.player.remember();
         self.pages.set_visible_child_name("home");
         self.show_mini();
@@ -191,7 +347,7 @@ impl Window {
         let args = ("show-panel", vec![page.to_variant()], std::collections::HashMap::<String, glib::Variant>::new()).to_variant();
         bus.call(Some("com.splashos.Settings"), "/com/splashos/Settings", "org.freedesktop.Application", "ActivateAction", Some(&args), None, gio::DBusCallFlags::NONE, -1, gio::Cancellable::NONE, |r| {
             if let Err(e) = r {
-                eprintln!("splash-player: Settings: {e}");
+                eprintln!("splash-media: Settings: {e}");
             }
         });
     }
@@ -213,10 +369,22 @@ impl Window {
                 }
             });
         };
-        add("open", &["<Ctrl>o"], |w| w.choose("Open", &["video/*", "audio/*"], |w, files| {
-            w.player.open_files(&files);
-            w.show_player();
-        }));
+        add("open", &["<Ctrl>o"], |w| w.choose("Open", &["video/*", "audio/*", "image/*"], |w, files| w.open_files(&files)));
+        add("new-playlist", &["<Ctrl>n"], |w| {
+            lists::add_to_playlist(w, Vec::new());
+        });
+        add("add-playing", &["<Ctrl>d"], |w| {
+            let (all, at) = w.player.tracks_now();
+            if let Some(t) = at.and_then(|i| all.get(i)) {
+                lists::add_to_playlist(w, vec![t.clone()]);
+            }
+        });
+        add("save-queue", &[], |w| {
+            let (all, _) = w.player.tracks_now();
+            if !all.is_empty() {
+                lists::add_to_playlist(w, all);
+            }
+        });
         add("add-subtitles", &[], |w| w.choose("Add Subtitles", &["application/x-subrip", "text/vtt", "text/x-ssa", "text/*"], |w, files| {
             for f in files.iter().filter_map(|f| f.path()) {
                 w.player.mpv.command(&["sub-add", &f.to_string_lossy(), "select"]);
@@ -247,25 +415,36 @@ impl Window {
                 w.show_home();
             }
         });
+        let me = Rc::downgrade(self);
+        self.viewer.back.connect_clicked(move |_| {
+            if let Some(w) = me.upgrade() {
+                w.show_home();
+            }
+        });
+        self.viewer.fullscreen.set_action_name(Some("win.fullscreen"));
         self.player.fullscreen.set_action_name(Some("win.fullscreen"));
-        let p = Rc::downgrade(&self.player);
+        let (p, v) = (Rc::downgrade(&self.player), Rc::downgrade(&self.viewer));
         self.window.connect_fullscreened_notify(move |w| {
-            if let Some(p) = p.upgrade() {
+            if let (Some(p), Some(v)) = (p.upgrade(), v.upgrade()) {
                 let (icon, tip) = if w.is_fullscreen() { ("view-restore-symbolic", "Leave Fullscreen (Esc)") } else { ("view-fullscreen-symbolic", "Fullscreen (F)") };
                 p.fullscreen.set_icon_name(icon);
                 p.fullscreen.set_tooltip_text(Some(tip));
                 p.back.set_visible(!w.is_fullscreen());
+                v.fullscreen.set_icon_name(icon);
+                v.fullscreen.set_tooltip_text(Some(tip));
+                v.back.set_visible(!w.is_fullscreen());
+                v.poke();
             }
         });
 
         let (me, a) = (Rc::downgrade(self), app.clone());
         self.player.follow(move |n| {
             let Some(w) = me.upgrade() else { return };
-            w.window.set_title(Some(if n.title.is_empty() { "Media Player" } else { &n.title }));
+            w.window.set_title(Some(if n.title.is_empty() { "Media" } else { &n.title }));
             w.mini_title.set_label(&n.title);
             // stopped: nothing to look at any longer
             let had = w.had.replace(!n.uri.is_empty());
-            if had && n.uri.is_empty() && !w.at_home() {
+            if had && n.uri.is_empty() && w.pages.visible_child_name().as_deref() == Some("player") {
                 w.show_home();
             }
             w.show_mini();
@@ -318,13 +497,38 @@ impl Window {
             if ours { glib::Propagation::Stop } else { glib::Propagation::Proceed }
         });
         self.player.page.add_controller(keys);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let me = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let Some(w) = me.upgrade() else { return glib::Propagation::Proceed };
+            let v = &w.viewer;
+            if v.in_menu() {
+                return glib::Propagation::Proceed;
+            }
+            if mods.contains(gdk::ModifierType::CONTROL_MASK) && key.to_lower() == gdk::Key::c {
+                let _ = v.page.activate_action("viewer.copy", None);
+                return glib::Propagation::Stop;
+            }
+            if mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            match key.to_lower() {
+                gdk::Key::f => v.fullscreen.emit_clicked(),
+                gdk::Key::Escape if w.window.is_fullscreen() => w.window.unfullscreen(),
+                gdk::Key::Escape => v.back.emit_clicked(),
+                _ if v.key(key) => {}
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        self.viewer.page.add_controller(keys);
 
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let me = Rc::downgrade(self);
         drop.connect_drop(move |_, v, _, _| {
             let (Some(w), Ok(files)) = (me.upgrade(), v.get::<gdk::FileList>()) else { return false };
-            w.player.open_files(&files.files());
-            w.show_player();
+            w.open_files(&files.files());
             true
         });
         self.window.add_controller(drop);
@@ -356,7 +560,7 @@ impl Window {
     fn choose(self: &Rc<Self>, title: &str, types: &[&str], f: impl Fn(&Rc<Window>, Vec<gio::File>) + 'static) {
         let filter = gtk::FileFilter::new();
         types.iter().for_each(|t| filter.add_mime_type(t));
-        filter.set_name(Some("Media"));
+        filter.set_name(Some("Videos, Music and Pictures"));
         let all = gtk::FileFilter::new();
         all.add_pattern("*");
         all.set_name(Some("All Files"));

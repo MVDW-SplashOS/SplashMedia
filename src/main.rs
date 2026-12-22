@@ -1,5 +1,5 @@
 use gtk::prelude::*;
-use splash_player::{gui, ui, APP_ID};
+use splash_media::{gui, ui, APP_ID};
 
 fn main() -> gtk::glib::ExitCode {
     let app = ui::application(APP_ID, gtk::gio::ApplicationFlags::HANDLES_OPEN);

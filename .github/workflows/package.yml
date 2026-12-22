@@ -1,7 +1,7 @@
-# Packages splash_player for SplashBuilder: proves that the offline build works,
+# Packages splash_media for SplashBuilder: proves that the offline build works,
 # puts the sources and the vendored crates in one tarball, and publishes it
 # as a pre-release (v<version>). Runs on every push to main.
-name: package splash_player
+name: package splash_media
 
 on:
   workflow_dispatch:
@@ -55,7 +55,7 @@ jobs:
         id: package
         run: |
           ver="${{ steps.version.outputs.version }}"
-          pkg="splash_player-$ver"
+          pkg="splash_media-$ver"
           mkdir -p "stage/$pkg"
           cp -r Cargo.toml Cargo.lock README.md src data .cargo vendor "stage/$pkg/"
           # the build recipe, as in every repacked package
@@ -68,7 +68,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "v${{ steps.version.outputs.version }}"
-          name: "splash_player ${{ steps.version.outputs.version }}"
+          name: "splash_media ${{ steps.version.outputs.version }}"
           prerelease: true
           fail_on_unmatched_files: true
           files: ${{ steps.package.outputs.tarball }}

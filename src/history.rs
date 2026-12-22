@@ -1,4 +1,4 @@
-//! What was watched and where it stopped: `~/.local/share/splash-player/
+//! What was watched, heard and looked at, and where it stopped: `~/.local/share/splash-media/
 //! history.json`, newest first.
 
 use serde_json::{json, Value};
@@ -17,7 +17,22 @@ pub struct Entry {
     pub duration: f64,
     /// address of a picture (online videos)
     pub picture: String,
+    pub subtitle: String,
+    pub kind: Kind,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Kind {
+    #[default]
+    Video,
+    /// a folder of music
+    Album,
+    /// a file, or a playlist's address
+    Playlist,
+    Picture,
+}
+
+const KINDS: [(Kind, &str); 4] = [(Kind::Video, "video"), (Kind::Album, "album"), (Kind::Playlist, "playlist"), (Kind::Picture, "picture")];
 
 impl Entry {
     /// Started and not finished: worth going on with.
@@ -38,7 +53,7 @@ impl History {
         let entries = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
         let s = |v: &Value| v.as_str().unwrap_or("").to_string();
         let n = |v: &Value| v.as_f64().unwrap_or(0.0);
-        let entries = entries.iter().map(|e| Entry { uri: s(&e["uri"]), title: s(&e["title"]), position: n(&e["position"]), duration: n(&e["duration"]), picture: s(&e["picture"]) }).filter(|e| !e.uri.is_empty()).collect();
+        let entries = entries.iter().map(|e| Entry { uri: s(&e["uri"]), title: s(&e["title"]), position: n(&e["position"]), duration: n(&e["duration"]), picture: s(&e["picture"]), subtitle: s(&e["subtitle"]), kind: KINDS.iter().find(|k| e["kind"] == k.1).map_or(Kind::Video, |k| k.0) }).filter(|e| !e.uri.is_empty()).collect();
         History { path, entries: RefCell::new(entries), enabled: Cell::new(true) }
     }
 
@@ -76,14 +91,19 @@ impl History {
         self.entries.borrow().iter().filter(|e| e.unfinished()).cloned().collect()
     }
 
+    /// Everything else, the last one first.
+    pub fn seen(&self) -> Vec<Entry> {
+        self.entries.borrow().iter().filter(|e| !e.unfinished()).cloned().collect()
+    }
+
     fn save(&self) {
-        let all: Vec<Value> = self.entries.borrow().iter().map(|e| json!({ "uri": e.uri, "title": e.title, "position": e.position, "duration": e.duration, "picture": e.picture })).collect();
+        let all: Vec<Value> = self.entries.borrow().iter().map(|e| json!({ "uri": e.uri, "title": e.title, "position": e.position, "duration": e.duration, "picture": e.picture, "subtitle": e.subtitle, "kind": KINDS.iter().find(|k| k.0 == e.kind).map_or("video", |k| k.1) })).collect();
         if let Some(d) = self.path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
         // only the user's business
         if let Err(e) = glib::file_set_contents_full(&self.path, Value::from(all).to_string().as_bytes(), glib::FileSetContentsFlags::CONSISTENT, 0o600) {
-            eprintln!("splash-player: {}: {e}", self.path.display());
+            eprintln!("splash-media: {}: {e}", self.path.display());
         }
     }
 }
@@ -94,7 +114,7 @@ mod tests {
 
     #[test]
     fn remembers() {
-        let path = std::env::temp_dir().join(format!("splash-player-history-{}/h.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("splash-media-history-{}/h.json", std::process::id()));
         let e = |uri: &str, position| Entry { uri: uri.into(), title: "T".into(), position, duration: 1000.0, ..Default::default() };
         let h = History::open(path.clone());
         h.put(e("a", 100.0));
@@ -104,6 +124,9 @@ mod tests {
         let h = History::open(path.clone());
         assert_eq!((h.position("a"), h.position("b"), h.position("c"), h.position("d")), (Some(200.0), None, None, None));
         assert_eq!(h.unfinished(), [e("a", 200.0)]);
+        assert_eq!(h.seen().iter().map(|e| e.uri.as_str()).collect::<Vec<_>>(), ["c", "b"]);
+        h.put(Entry { kind: Kind::Album, ..e("d", 0.0) });
+        assert_eq!(History::open(path.clone()).seen()[0].kind, Kind::Album);
         h.forget("a");
         assert!(h.unfinished().is_empty());
         h.enabled.set(false);

@@ -1,4 +1,4 @@
-//! What Settings › Apps › Media Player has: `data/settings/` declares it,
+//! What Settings › Apps › Media has: `data/settings/` declares it,
 //! Settings writes the changed values to a file, read here.
 
 use crate::APP_ID;
@@ -7,7 +7,7 @@ use gtk::{gio, glib};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-const DECLARED: &str = include_str!("../data/settings/com.splashos.Player.json");
+const DECLARED: &str = include_str!("../data/settings/com.splashos.Media.json");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
@@ -17,6 +17,8 @@ pub struct Prefs {
     pub audio_language: String,
     pub subtitle_language: String,
     pub subtitle_size: i64,
+    /// seconds a picture stays in a slideshow
+    pub slideshow: i64,
 }
 
 pub fn path() -> PathBuf {
@@ -41,6 +43,7 @@ pub fn read(path: &Path) -> Prefs {
         audio_language: text("audio-language"),
         subtitle_language: text("subtitle-language"),
         subtitle_size: get("subtitle-size").as_i64().unwrap_or(100).clamp(50, 300),
+        slideshow: get("slideshow").as_i64().unwrap_or(5).clamp(1, 60),
     }
 }
 
@@ -70,7 +73,7 @@ mod tests {
 
     #[test]
     fn values() {
-        let p = std::env::temp_dir().join(format!("splash-player-prefs-{}.json", std::process::id()));
+        let p = std::env::temp_dir().join(format!("splash-media-prefs-{}.json", std::process::id()));
         let d = read(&p);
         assert_eq!((d.gpu, d.resume, d.quality.as_str(), d.subtitle_size), (true, true, "1080", 100));
         std::fs::write(&p, r#"{"gpu": false, "resume": "yes", "subtitle-size": 9000, "subtitle-language": " nl "}"#).unwrap();

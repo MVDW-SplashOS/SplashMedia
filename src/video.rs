@@ -11,7 +11,7 @@ pub fn new(mpv: &Rc<Mpv>) -> gtk::GLArea {
     area.connect_realize(move |a| {
         a.make_current();
         if let Some(e) = a.error() {
-            return eprintln!("splash-player: no OpenGL: {e}");
+            return eprintln!("splash-media: no OpenGL: {e}");
         }
         // mpv's sharp scaling draws black or a grid on Mesa's CPU renderer
         // (virtual machines), and is slow there
@@ -27,7 +27,7 @@ pub fn new(mpv: &Rc<Mpv>) -> gtk::GLArea {
             }
         };
         if let Err(e) = m.start_drawing(wayland(&a.display()), redraw) {
-            eprintln!("splash-player: mpv cannot draw: {e}");
+            eprintln!("splash-media: mpv cannot draw: {e}");
         }
     });
     let m = mpv.clone();

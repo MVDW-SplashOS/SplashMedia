@@ -1,5 +1,5 @@
-//! The videos and music of this computer: finding them in the Videos and
-//! Music folders, and their pictures (ffmpeg, kept in ~/.cache/splash-player).
+//! The videos, music and pictures of this computer: finding them in their
+//! folders, and their pictures (ffmpeg, kept in ~/.cache/splash-media).
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use std::time::UNIX_EPOCH;
 
 const VIDEO: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v", "mpg", "mpeg", "ts", "m2ts", "mts", "wmv", "flv", "ogv", "3gp", "vob", "asf", "divx"];
 const AUDIO: &[&str] = &["mp3", "flac", "ogg", "opus", "oga", "m4a", "aac", "wav", "wma", "aiff", "aif", "ape", "wv", "mka", "alac"];
+const IMAGE: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "avif", "heic", "heif", "jxl", "tif", "tiff", "bmp", "svg", "svgz", "ico", "tga", "ppm", "pgm", "pbm", "qoi"];
 /// Folders are read this deep, and not more files than this.
 const DEPTH: usize = 6;
 const MOST: usize = 20_000;
@@ -15,6 +16,7 @@ const MOST: usize = 20_000;
 pub enum Kind {
     Video,
     Audio,
+    Image,
 }
 
 pub fn kind(path: &Path) -> Option<Kind> {
@@ -22,7 +24,7 @@ pub fn kind(path: &Path) -> Option<Kind> {
     if VIDEO.contains(&ext.as_str()) {
         Some(Kind::Video)
     } else {
-        AUDIO.contains(&ext.as_str()).then_some(Kind::Audio)
+        AUDIO.contains(&ext.as_str()).then_some(Kind::Audio).or_else(|| IMAGE.contains(&ext.as_str()).then_some(Kind::Image))
     }
 }
 
@@ -87,9 +89,18 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 
 /// The playable files in a folder, in order.
 pub fn files(dir: &Path) -> Vec<PathBuf> {
+    of(dir, DEPTH, |k| k != Kind::Image)
+}
+
+/// The pictures in a folder; `deep`: in the folders in it too.
+pub fn images(dir: &Path, deep: bool) -> Vec<PathBuf> {
+    of(dir, if deep { DEPTH } else { 0 }, |k| k == Kind::Image)
+}
+
+fn of(dir: &Path, depth: usize, f: impl Fn(Kind) -> bool) -> Vec<PathBuf> {
     let mut all = Vec::new();
-    walk(dir, DEPTH, &mut all);
-    all.retain(|p| kind(p).is_some());
+    walk(dir, depth, &mut all);
+    all.retain(|p| kind(p).is_some_and(&f));
     all
 }
 
@@ -100,7 +111,16 @@ pub fn title(path: &Path) -> String {
 
 /// Newest first.
 pub fn videos(dir: &Path) -> Vec<Item> {
-    let mut all: Vec<_> = files(dir).into_iter().filter(|p| kind(p) == Some(Kind::Video)).map(|p| (p.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p)).collect();
+    newest(dir, files(dir).into_iter().filter(|p| kind(p) == Some(Kind::Video)))
+}
+
+/// Newest first.
+pub fn pictures(dir: &Path) -> Vec<Item> {
+    newest(dir, images(dir, true).into_iter())
+}
+
+fn newest(dir: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Item> {
+    let mut all: Vec<_> = files.map(|p| (p.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p)).collect();
     all.sort_by(|a, b| b.0.cmp(&a.0));
     all.into_iter()
         .map(|(_, p)| {
@@ -130,9 +150,14 @@ pub fn music(dir: &Path) -> Vec<Item> {
     all
 }
 
+/// A card for one album.
+pub fn album(folder: &Path) -> Vec<PathBuf> {
+    of(folder, 0, |k| k == Kind::Audio)
+}
+
 fn cache(key: &str) -> PathBuf {
     let sum = glib::compute_checksum_for_string(glib::ChecksumType::Sha256, key).unwrap_or_default();
-    glib::user_cache_dir().join("splash-player/pictures").join(format!("{sum}.jpg"))
+    glib::user_cache_dir().join("splash-media/pictures").join(format!("{sum}.jpg"))
 }
 
 /// Writes a file through a neighbour: nobody sees half a picture.
@@ -147,7 +172,7 @@ fn make(to: &Path, f: impl FnOnce(&Path) -> bool) -> Option<PathBuf> {
     None
 }
 
-fn run(program: &str, args: &[&std::ffi::OsStr]) -> bool {
+pub fn run(program: &str, args: &[&std::ffi::OsStr]) -> bool {
     use std::process::{Command, Stdio};
     // files are not trusted to end; `timeout` is in coreutils
     Command::new("timeout").arg("20").arg(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
@@ -155,7 +180,8 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> bool {
 
 /// The picture of a file: a still, the cover in it, or one next to it. Slow:
 /// for a thread.
-pub fn picture(path: &Path) -> Option<PathBuf> {
+pub fn picture(path: &Path, large: bool) -> Option<PathBuf> {
+    let width = if large { 1280 } else { 480 };
     let audio = kind(path) == Some(Kind::Audio);
     if audio {
         for name in ["cover.jpg", "folder.jpg", "cover.png", "folder.png", "Cover.jpg", "Folder.jpg", "front.jpg"] {
@@ -166,21 +192,56 @@ pub fn picture(path: &Path) -> Option<PathBuf> {
         }
     }
     let changed = path.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let to = cache(&format!("{}\n{changed}", path.display()));
+    let to = cache(&format!("{}\n{changed}{}", path.display(), if large { "\nlarge" } else { "" }));
     if to.is_file() {
         return Some(to);
+    }
+    if kind(path) == Some(Kind::Image) {
+        // ffmpeg does not draw; GTK does
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")) {
+            return Some(path.into());
+        }
+        let turn = crate::image::turn(path);
+        return make(&to, |part| {
+            let filter = format!("{}scale={width}:{width}:force_original_aspect_ratio=increase:force_divisible_by=2", turn.filter());
+            let mut a: Vec<&std::ffi::OsStr> = ["-v", "error", "-nostdin"].map(AsRef::as_ref).to_vec();
+            // ours; which ffmpegs do it for a JPEG differs
+            if turn != Default::default() {
+                a.push("-noautorotate".as_ref());
+            }
+            a.extend(["-i".as_ref(), path.as_os_str()]);
+            a.extend(["-frames:v", "1", "-vf", &filter, "-y"].map(AsRef::<std::ffi::OsStr>::as_ref));
+            a.push(part.as_os_str());
+            run("ffmpeg", &a)
+        });
     }
     let still = |at: &str| {
         make(&to, |part| {
             let mut a: Vec<&std::ffi::OsStr> = ["-v", "error", "-nostdin", "-ss", at, "-i"].map(AsRef::as_ref).to_vec();
-            let filter = if audio { "scale=480:-2" } else { "thumbnail=24,scale=480:-2" };
+            let filter = format!("{}scale={width}:-2", if audio { "" } else { "thumbnail=24," });
             a.push(path.as_os_str());
-            a.extend(["-map", "0:v:0", "-frames:v", "1", "-vf", filter, "-y"].map(AsRef::<std::ffi::OsStr>::as_ref));
+            a.extend(["-map", "0:v:0", "-frames:v", "1", "-vf", &filter, "-y"].map(AsRef::<std::ffi::OsStr>::as_ref));
             a.push(part.as_os_str());
             run("ffmpeg", &a)
         })
     };
     if audio { still("0") } else { still("20").or_else(|| still("0")) }
+}
+
+/// Title, artist, track and length in a file. Slow: for a thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tags {
+    pub title: String,
+    pub artist: String,
+    pub length: f64,
+}
+
+pub fn tags(path: &Path) -> Tags {
+    let out = std::process::Command::new("timeout").args(["10", "ffprobe", "-v", "error", "-show_entries", "format=duration:format_tags=title,artist:stream_tags=title,artist", "-of", "json", "-i"]).arg(path).stdin(std::process::Stdio::null()).output();
+    let v: serde_json::Value = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    // Ogg has them in the stream
+    let tag = |name: &str| std::iter::once(&v["format"]).chain(v["streams"].as_array().into_iter().flatten()).filter_map(|p| p["tags"].as_object()).flatten().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_str()).unwrap_or("").trim().to_string();
+    Tags { title: tag("title"), artist: tag("artist"), length: v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0) }
 }
 
 /// The picture at an https address. Slow: for a thread.
@@ -208,7 +269,7 @@ mod tests {
 
     #[test]
     fn scan() {
-        let dir = std::env::temp_dir().join(format!("splash-player-library-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("splash-media-library-{}", std::process::id()));
         for f in ["Film_one.mkv", "Show/E2.mp4", "Show/E10.mp4", "notes.txt", ".hidden/x.mp4", "Band/Album/10 b.flac", "Band/Album/2 a.flac", "single.mp3"] {
             let p = dir.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

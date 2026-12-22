@@ -75,7 +75,7 @@ fn property(p: &Player, name: &str) -> glib::Variant {
     match name {
         "CanQuit" | "CanRaise" | "CanControl" => true.to_variant(),
         "HasTrackList" => false.to_variant(),
-        "Identity" => "Media Player".to_variant(),
+        "Identity" => "Media".to_variant(),
         "DesktopEntry" => crate::APP_ID.to_variant(),
         "SupportedUriSchemes" => vec!["file", "http", "https"].to_variant(),
         "SupportedMimeTypes" => Vec::<String>::new().to_variant(),
@@ -156,7 +156,7 @@ pub fn start(bus: &gio::DBusConnection, player: &Rc<Player>, raise: impl Fn() + 
             })
             .build();
         if let Err(e) = done {
-            return eprintln!("splash-player: media controls: {e}");
+            return eprintln!("splash-media: media controls: {e}");
         }
     }
     let (b, me) = (bus.clone(), Rc::downgrade(player));
@@ -175,7 +175,7 @@ pub fn start(bus: &gio::DBusConnection, player: &Rc<Player>, raise: impl Fn() + 
         let _ = b.emit_signal(None, PATH, PLAYER, "Seeked", Some(&(micro(at),).to_variant()));
     });
     // owned for as long as the app runs
-    gio::bus_own_name_on_connection(bus, "org.mpris.MediaPlayer2.splashplayer", gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {});
+    gio::bus_own_name_on_connection(bus, "org.mpris.MediaPlayer2.splashmedia", gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {});
 }
 
 #[cfg(test)]

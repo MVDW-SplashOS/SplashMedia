@@ -8,7 +8,7 @@
           "key": "resume",
           "type": "switch",
           "title": "Remember Where You Stopped",
-          "subtitle": "Keeps a list of what you watched, on this computer only",
+          "subtitle": "Keeps a list of what you viewed, on this computer only",
           "default": true
         },
         {
@@ -29,6 +29,20 @@
             { "value": "best", "title": "The best there is" }
           ],
           "default": "1080"
+        }
+      ]
+    },
+    {
+      "title": "Pictures",
+      "settings": [
+        {
+          "key": "slideshow",
+          "type": "number",
+          "title": "Slideshow",
+          "subtitle": "Seconds for each picture",
+          "min": 1,
+          "max": 60,
+          "default": 5
         }
       ]
     },

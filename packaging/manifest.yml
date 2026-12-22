@@ -1,9 +1,9 @@
 # Basic package metadata
-package: "Splash_player"
+package: "Splash_media"
 version: "0.1.0"
 
 # Build information
 build:
   1:
-    script: "splash_player.sh"
+    script: "splash_media.sh"
     patch: false
