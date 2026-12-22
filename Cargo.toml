@@ -25,6 +25,26 @@ name = "online"
 path = "tests/online.rs"
 harness = false
 
+[[test]]
+name = "hands"
+path = "tests/hands.rs"
+harness = false
+
+[[test]]
+name = "eyes"
+path = "tests/eyes.rs"
+harness = false
+
+[[test]]
+name = "app"
+path = "tests/app.rs"
+harness = false
+
+[[test]]
+name = "wrong"
+path = "tests/wrong.rs"
+harness = false
+
 [dependencies]
 gtk = { package = "gtk4", version = "0.9", features = ["v4_12"] }
 adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }

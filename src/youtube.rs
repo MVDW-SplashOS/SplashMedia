@@ -503,4 +503,27 @@ mod tests {
         assert_eq!((video.channel.as_str(), video.about.as_str()), ("", "370K views · 1 month ago"));
         assert!(a_channel("UCabc", Tab::Live, &v).page.items.is_empty());
     }
+
+    #[test]
+    fn older_shapes() {
+        let v = json!({"contents": [
+            {"adSlotRenderer": {"videoRenderer": {"videoId": "abcdefghi_0", "title": {"simpleText": "Ad"}}}},
+            {"shortsLockupViewModel": {"onTap": {"x": {"videoId": "abcdefghi_1"}}, "overlayMetadata": {"primaryText": {"content": "Short"}, "secondaryText": {"content": "1M views"}}, "thumbnailViewModel": {"x": {"sources": [{"url": "https://i/s"}]}}}},
+            {"shortsLockupViewModel": {"onTap": {"x": {"videoId": "abcdefghi_2"}}, "overlayMetadata": {"primaryText": {"content": "Other"}, "secondRow": {"x": {"content": "2M views"}}}}},
+            {"playlistRenderer": {"playlistId": "PL1", "title": {"simpleText": "Old"}, "videoCount": "1,234", "shortBylineText": {"simpleText": "Chan"}, "thumbnails": [{"thumbnails": [{"url": "https://i/p"}]}]}},
+            {"gridPlaylistRenderer": {"playlistId": "PL2", "title": {"simpleText": "Grid"}, "videoCountShortText": {"simpleText": "7"}, "thumbnail": {"thumbnails": [{"url": "https://i/g"}]}}}]});
+        let p = page(&v, "browse");
+        let [Found::Video(a), Found::Video(b), Found::Playlist(c, by), Found::Playlist(d, _)] = p.items.as_slice() else { panic!("{:?}", p.items) };
+        assert_eq!((a.title.as_str(), a.about.as_str(), a.picture.as_str(), b.about.as_str()), ("Short", "1M views", "https://i/s", "2M views"));
+        assert_eq!((c.count, c.picture.as_str(), by.as_str()), (1234, "https://i/p", "Chan"));
+        assert_eq!((d.count, d.picture.as_str()), (7, "https://i/g"));
+    }
+
+    #[test]
+    fn tabs() {
+        assert_eq!(Tab::ALL.map(Tab::title), ["Videos", "Shorts", "Live", "Playlists"]);
+        assert_eq!(Tab::Search.title(), "Search");
+        let all: std::collections::HashSet<_> = Tab::ALL.into_iter().map(Tab::params).collect();
+        assert_eq!(all.len(), 4);
+    }
 }

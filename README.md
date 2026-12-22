@@ -131,13 +131,26 @@ splash_media:
 
 ```sh
 cargo test --lib
-env -u WAYLAND_DISPLAY GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a cargo test --test gui --test online
+for t in gui online hands eyes app wrong; do
+  env -u WAYLAND_DISPLAY -u DISPLAY GDK_BACKEND=x11 GTK_A11Y=none GSETTINGS_BACKEND=memory \
+    dbus-run-session --config-file=tests/bus.conf -- xvfb-run -a cargo test --test $t
+done
 ```
 
-`gui` and `online` open the real window; they play small files that ffmpeg makes,
-and ask a YouTube that is made up (`tests/common`);
-without unsetting `WAYLAND_DISPLAY` it would open on your own desktop.
-`SPLASH_SHOTS=<dir>` saves pictures of it.
+Without unsetting `WAYLAND_DISPLAY` they would open on your own desktop, and
+so would the file manager without `tests/bus.conf`.
+
+| Test | What it does |
+|---|---|
+| `gui` | files of this computer: videos, music, pictures, playlists |
+| `online` | YouTube, with and without an account |
+| `hands` | keys, pointer, menus, dialogs and the player, full screen (with `kwin_x11`, when it is there) |
+| `eyes` | the picture viewer |
+| `app` | the program itself, over D-Bus |
+| `wrong` | no connection, refusals, damaged files |
+
+They play small files that ffmpeg makes, and ask a YouTube that is made up
+(`tests/common`). `SPLASH_SHOTS=<dir>` saves pictures of the window.
 
 ## License
 

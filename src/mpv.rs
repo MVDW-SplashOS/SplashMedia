@@ -416,4 +416,14 @@ mod tests {
         m.set("volume", "a\0b");
         assert_eq!(m.number("volume"), 42.0);
     }
+
+    #[test]
+    fn what_mpv_does_not_know() {
+        // told on stderr, and it goes on
+        let m = Mpv::new(&[("vo", "null"), ("ao", "null"), ("idle", "yes"), ("no-such-option", "1")]).unwrap();
+        m.command(&["no-such-command"]);
+        m.set_chapters(&[(0.0, "One".into())]);
+        assert_eq!(m.get("chapter-list"), Value::Array(vec![]));
+        m.draw(10, 10);
+    }
 }

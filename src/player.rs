@@ -72,8 +72,8 @@ pub struct Player {
     busy: gtk::Spinner,
     elapsed: gtk::Label,
     left: gtk::Label,
-    previous: gtk::Button,
-    next: gtk::Button,
+    pub previous: gtk::Button,
+    pub next: gtk::Button,
     volume_button: gtk::MenuButton,
     menus: Vec<gtk::MenuButton>,
     pub chapters: gio::Menu,
@@ -81,7 +81,7 @@ pub struct Player {
     /// where the chapters start, and their names
     names: RefCell<Vec<(f64, String)>>,
     /// the chapters in the seek bar
-    marks: gtk::DrawingArea,
+    pub marks: gtk::DrawingArea,
     /// chapters and subtitles for this address, once it is open
     extras: RefCell<Option<(String, web::Extras)>>,
     prefs: RefCell<Prefs>,
@@ -253,7 +253,7 @@ impl Player {
         side_bar.pack_end(&gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("Save as Playlist…").action_name("win.save-queue").build());
         side.add_top_bar(&side_bar);
         side.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&list).build()));
-        let page = adw::OverlaySplitView::builder().content(&toasts).sidebar(&side).sidebar_position(gtk::PackType::End).show_sidebar(false).min_sidebar_width(240.0).max_sidebar_width(320.0).build();
+        let page = adw::OverlaySplitView::builder().pin_sidebar(true).content(&toasts).sidebar(&side).sidebar_position(gtk::PackType::End).show_sidebar(false).min_sidebar_width(240.0).max_sidebar_width(320.0).build();
         page.bind_property("show-sidebar", &list_button, "active").bidirectional().sync_create().build();
 
         let menus = vec![volume_button.clone(), tracks_button, more_button, chapters_button.clone()];
@@ -429,7 +429,7 @@ impl Player {
                 self.loading.set(false);
                 self.busy.set_visible(false);
                 // mpv does not tell what is the same as for the one before
-                for name in ["duration", "chapter-list"] {
+                for name in ["media-title", "metadata", "duration", "chapter-list"] {
                     self.property(name, self.mpv.get(name));
                 }
                 self.add_extras();

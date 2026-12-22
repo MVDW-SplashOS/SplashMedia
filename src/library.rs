@@ -302,4 +302,12 @@ mod tests {
         assert!(m[0].files[0].ends_with("2 a.flac"));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn order_of_the_same() {
+        assert_eq!(natural("a", "a"), Ordering::Equal);
+        assert_eq!(natural("a", "a 1"), Ordering::Less);
+        assert_eq!(natural("a 1", "a"), Ordering::Greater);
+        assert_eq!(natural("a 2", "a 2b"), Ordering::Less);
+    }
 }

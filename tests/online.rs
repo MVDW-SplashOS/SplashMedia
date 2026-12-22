@@ -26,23 +26,8 @@ fn main() {
     s.youtube();
     // the accounts service: None is signed out
     let session: Rc<RefCell<Option<String>>> = Rc::default();
-    let allowed = Rc::new(std::cell::Cell::new(false));
-    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
-    let node = gio::DBusNodeInfo::for_xml(ACCOUNTS).unwrap();
-    let (own, ok) = (session.clone(), allowed.clone());
-    bus.register_object("/com/splashos/Accounts", &node.lookup_interface("com.splashos.Accounts1").unwrap())
-        .method_call(move |_, _, _, _, method, args, call| match method {
-            "ListAccounts" => call.return_value(Some(&(own.borrow().iter().map(|_| "youtube").collect::<Vec<_>>(),).to_variant())),
-            _ if !ok.get() => call.return_dbus_error("com.splashos.Accounts.Error.Denied", "no"),
-            "GetSession" => call.return_value(Some(&(own.borrow().clone().unwrap(),).to_variant())),
-            _ => {
-                own.replace(args.child_value(1).get());
-                call.return_value(None)
-            }
-        })
-        .build()
-        .unwrap();
-    let _name = gio::bus_own_name_on_connection(&bus, "com.splashos.Accounts", gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {});
+    let allowed = Rc::new(Cell::new(false));
+    accounts(&session, &allowed);
     session.replace(Some(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsecret\n".into()));
     m.go(Spot::Recommended);
     // the user does not let it
@@ -156,7 +141,7 @@ fn main() {
         !m.has_feeds() && m.feed.list.store.n_items() == 0
     });
     w.open_card(&splash_media::home::Card::list(&public));
-    until("a playlist without an account", || names() == ["Video 1"]);
+    until("a playlist without an account", || names() == ["Video 1", "Video 7"]);
     w.nav.pop_to_tag("home");
     assert!(p.seek.value() > 1.0 && !p.curtain.is_visible());
     w.play(&found[0]);

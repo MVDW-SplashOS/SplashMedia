@@ -55,11 +55,6 @@ pub fn action(app: &adw::Application, map: &impl IsA<gio::ActionMap>, scope: &st
     action
 }
 
-/// A flat icon button for header bars.
-pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
-    gtk::Button::builder().icon_name(icon).tooltip_text(tooltip).build()
-}
-
 /// Renders `widget` into a PNG (the README pictures and the GUI tests).
 pub fn screenshot(widget: &impl IsA<gtk::Widget>, path: &std::path::Path) -> bool {
     let widget = widget.upcast_ref::<gtk::Widget>();
@@ -88,30 +83,12 @@ impl Settings {
         Settings { file, path }
     }
 
-    pub fn string(&self, key: &str) -> Option<String> {
-        self.file.string(GROUP, key).ok().map(Into::into)
-    }
-
     pub fn int(&self, key: &str, default: i32) -> i32 {
         self.file.integer(GROUP, key).unwrap_or(default)
     }
 
-    pub fn bool(&self, key: &str, default: bool) -> bool {
-        self.file.boolean(GROUP, key).unwrap_or(default)
-    }
-
-    pub fn set_string(&self, key: &str, value: &str) {
-        self.file.set_string(GROUP, key, value);
-        self.save();
-    }
-
     pub fn set_int(&self, key: &str, value: i32) {
         self.file.set_integer(GROUP, key, value);
-        self.save();
-    }
-
-    pub fn set_bool(&self, key: &str, value: bool) {
-        self.file.set_boolean(GROUP, key, value);
         self.save();
     }
 

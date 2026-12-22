@@ -655,24 +655,18 @@ impl Window {
     }
 
     fn ask_address(self: &Rc<Self>) {
-        let entry = adw::EntryRow::builder().title("Address").input_purpose(gtk::InputPurpose::Url).build();
+        let entry = adw::EntryRow::builder().title("Address").input_purpose(gtk::InputPurpose::Url).activates_default(true).build();
         let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
         list.append(&entry);
         let dialog = adw::AlertDialog::builder().heading("Open an Address").body("A video page, such as one of YouTube, or the address of a stream.").extra_child(&list).default_response("open").close_response("cancel").build();
         dialog.add_responses(&[("cancel", "_Cancel"), ("open", "_Open")]);
         dialog.set_response_appearance("open", adw::ResponseAppearance::Suggested);
         dialog.set_response_enabled("open", false);
+        dialog.set_default_response(Some("open"));
         let d = dialog.downgrade();
         entry.connect_changed(move |e| {
             if let Some(d) = d.upgrade() {
                 d.set_response_enabled("open", address(&e.text()).is_some());
-            }
-        });
-        let d = dialog.downgrade();
-        entry.connect_entry_activated(move |e| {
-            if let Some(d) = d.upgrade().filter(|_| address(&e.text()).is_some()) {
-                d.emit_by_name::<()>("response", &[&"open"]);
-                d.force_close();
             }
         });
         let me = Rc::downgrade(self);

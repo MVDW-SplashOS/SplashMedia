@@ -244,4 +244,12 @@ mod tests {
         assert_eq!(y("https://youtu.be/abcdefghi_1?t=3").as_deref(), Some("abcdefghi_1"));
         assert_eq!((y("https://www.youtube.com/watch?v=short"), y("file:///a"), y("https://evil.example/watch?v=abcdefghi_1")), (None, None, None));
     }
+
+    #[test]
+    fn too_large() {
+        let p = std::env::temp_dir().join(format!("splash-media-large-{}.m3u8", std::process::id()));
+        std::fs::File::create(&p).unwrap().set_len(1 << 30).unwrap();
+        assert_eq!(Store(std::env::temp_dir()).read(&p).err().unwrap(), "The playlist is too large.");
+        std::fs::remove_file(p).unwrap();
+    }
 }

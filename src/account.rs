@@ -31,13 +31,6 @@ pub enum Feed {
 impl Feed {
     pub const ALL: [Feed; 2] = [Feed::Recommended, Feed::Subscriptions];
 
-    pub fn title(self) -> &'static str {
-        match self {
-            Feed::Recommended => "Recommended",
-            Feed::Subscriptions => "Subscriptions",
-        }
-    }
-
     fn url(self) -> &'static str {
         match self {
             Feed::Recommended => "https://www.youtube.com/",

@@ -155,4 +155,24 @@ mod tests {
         assert!(History::open(path.clone()).unfinished().is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+
+    #[test]
+    fn put_back_and_switched_off() {
+        let dir = std::env::temp_dir().join(format!("splash-media-back-{}", std::process::id()));
+        let h = History::open(dir.join("h.json"));
+        h.put(Entry { uri: "file:///a".into(), position: 60.0, duration: 600.0, ..Default::default() });
+        assert_eq!(h.position("file:///a"), Some(60.0));
+        let gone = h.forget("file:///a").unwrap();
+        h.put_back(gone.clone());
+        h.put_back(gone);
+        assert_eq!(h.unfinished().len(), 1);
+        h.enabled.set(false);
+        assert_eq!(h.position("file:///a"), None);
+        // nowhere to write: it is told, and goes on
+        std::fs::write(dir.join("file"), "").unwrap();
+        let h = History::open(dir.join("file/h.json"));
+        h.put(Entry { uri: "file:///b".into(), ..Default::default() });
+        assert_eq!(h.seen().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

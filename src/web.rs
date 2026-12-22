@@ -377,4 +377,13 @@ mod tests {
         assert!(explain("Usage: yt-dlp\n\nyt-dlp: error: no such option: --js-runtimes\n").contains("too old"));
         assert_eq!(explain(""), "The video could not be opened.");
     }
+
+    #[test]
+    fn who_should_sign_in() {
+        let e = || "ERROR: Sign in to confirm you’re not a bot".to_string();
+        assert!(sign_in(e(), Some("Surf"), true).contains("youtube.com in Surf"));
+        assert!(sign_in(e(), Some("Lynx"), false).contains("cannot read the cookies of Lynx"));
+        assert!(sign_in(e(), None, false).contains("see its settings"));
+        assert_eq!(sign_in("Gone".into(), None, false), "Gone");
+    }
 }

@@ -174,4 +174,26 @@ mod tests {
         assert_eq!(Turn::exif(99), Turn::default());
         assert_eq!(Turn::exif(5).filter(), "hflip,transpose=cclock,");
     }
+
+    #[test]
+    fn all_ways_to_hold_it() {
+        let all: Vec<_> = (1..=9).map(|n| Turn::exif(n)).map(|t| (t.quarters, t.mirrored)).collect();
+        assert_eq!(all, [(0, false), (0, true), (2, false), (2, true), (3, true), (1, false), (1, true), (3, false), (0, false)]);
+        // the picture starts, and no EXIF was there
+        assert_eq!(orientation(&[0xff, 0xd8, 0xff, 0xda, 0, 9]), None);
+    }
+
+    #[test]
+    fn other_kinds() {
+        let dir = std::env::temp_dir().join(format!("splash-media-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let huge = dir.join("huge.png");
+        std::fs::File::create(&huge).unwrap().set_len(LARGEST + 1).unwrap();
+        assert_eq!(read(&huge).err().unwrap(), "The picture is too large.");
+        assert!(read(&dir.join("none.png")).is_err());
+        let bad = dir.join("bad.svg");
+        std::fs::write(&bad, "<svg").unwrap();
+        assert!(read(&bad).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

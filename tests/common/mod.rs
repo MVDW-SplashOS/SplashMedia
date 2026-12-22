@@ -20,6 +20,7 @@ pub fn settle(ms: u64) {
     }
 }
 
+#[track_caller]
 pub fn until(why: &str, f: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(15);
     while !f() {
@@ -78,6 +79,63 @@ pub fn click(w: &gtk::Widget, text: &str) -> bool {
     false
 }
 
+/// Runs something slow on a thread while the window goes on.
+pub fn aside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let t = std::thread::spawn(f);
+    until("the thread is done", || t.is_finished());
+    t.join().unwrap()
+}
+
+/// Does what an input device would: tells the controllers of a widget.
+pub fn touch<C: IsA<gtk::EventController> + IsA<glib::Object>>(w: &impl IsA<gtk::Widget>, signal: &str, args: &[&dyn ToValue]) -> usize {
+    let all = w.observe_controllers();
+    let all: Vec<C> = (0..all.n_items()).filter_map(|i| all.item(i).and_downcast::<C>()).collect();
+    let args: Vec<glib::Value> = args.iter().map(|a| a.to_value()).collect();
+    for c in &all {
+        c.emit_by_name_with_values(signal, &args);
+    }
+    all.len()
+}
+
+pub fn press(w: &impl IsA<gtk::Widget>, key: gdk::Key, mods: gdk::ModifierType) -> bool {
+    let all = w.observe_controllers();
+    (0..all.n_items()).filter_map(|i| all.item(i).and_downcast::<gtk::EventControllerKey>()).any(|c| c.emit_by_name::<bool>("key-pressed", &[&glib::translate::IntoGlib::into_glib(key), &0u32, &mods]))
+}
+
+/// Everything of a type below a widget.
+pub fn every<T: IsA<gtk::Widget> + IsA<glib::Object>>(w: &impl IsA<gtk::Widget>) -> Vec<T> {
+    let mut found = Vec::new();
+    let mut c = w.as_ref().first_child();
+    while let Some(x) = c {
+        found.extend(x.downcast_ref::<T>().cloned());
+        found.extend(every::<T>(&x));
+        c = x.next_sibling();
+    }
+    found
+}
+
+/// The accounts service of Settings: None is signed out, and it may say no.
+pub fn accounts(session: &Rc<RefCell<Option<String>>>, allowed: &Rc<Cell<bool>>) {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
+    let node = gio::DBusNodeInfo::for_xml(ACCOUNTS).unwrap();
+    let (own, ok) = (session.clone(), allowed.clone());
+    bus.register_object("/com/splashos/Accounts", &node.lookup_interface("com.splashos.Accounts1").unwrap())
+        .method_call(move |_, _, _, _, method, args, call| match method {
+            "ListAccounts" => call.return_value(Some(&(own.borrow().iter().map(|_| "youtube").collect::<Vec<_>>(),).to_variant())),
+            _ if !ok.get() => call.return_dbus_error("com.splashos.Accounts.Error.Denied", "no"),
+            "GetSession" if own.borrow().as_ref().is_some_and(|s| s == "broken") => call.return_dbus_error("com.splashos.Accounts.Error.Failed", "no"),
+            "RenewSession" if own.borrow().as_ref().is_some_and(|s| s.contains("kept")) => call.return_dbus_error("com.splashos.Accounts.Error.Failed", "no"),
+            "GetSession" => call.return_value(Some(&(own.borrow().clone().unwrap(),).to_variant())),
+            _ => {
+                own.replace(args.child_value(1).get());
+                call.return_value(None)
+            }
+        })
+        .build()
+        .unwrap();
+    gio::bus_own_name_on_connection(&bus, "com.splashos.Accounts", gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {});
+}
+
 pub fn shot(w: &impl IsA<gtk::Widget>, name: &str) {
     if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
         settle(400);
@@ -129,33 +187,50 @@ pub const ACCOUNTS: &str = r#"<node><interface name="com.splashos.Accounts1"><me
 pub const CURL: &str = r##"#!/bin/sh
 for a; do
   case $last in
+    --output) out=$a ;;
     --cookie) jar=$a ;; --cookie-jar) new=$a ;; --data-binary) body=${a#@} ;;
     --header) case $a in @*) head=${a#@} ;; esac ;;
   esac
   last=$a
 done
 listed() { echo '{"playlistVideoRenderer":{"videoId":"abcdefghi_'$1'","setVideoId":"S'$1'","title":{"simpleText":"Video '$1'"},"shortBylineText":{"simpleText":"Somebody"},"lengthText":{"simpleText":"1:0'$1'"}}}'; }
-found() { echo '{"videoRenderer":{"videoId":"abcdef'$1'","title":{"simpleText":"Found '$1'"},"ownerText":{"runs":[{"text":"Chan","navigationEndpoint":{"browseEndpoint":{"browseId":"UCchan"}}}]},"lengthText":{"simpleText":"2:0'${1#????}'"},"shortViewCountText":{"simpleText":"2.5M views"},"publishedTimeText":{"simpleText":"1 year ago"},"channelThumbnailSupportedRenderers":{"thumbnails":[{"url":"https://yt3.test/a.jpg"}]}}}'; }
+found() { echo '{"videoRenderer":{"videoId":"abcdef'$1'","title":{"simpleText":"Found '$1'"},"thumbnail":{"thumbnails":[{"url":"https://yt3.test/t.jpg"}]},"ownerText":{"runs":[{"text":"Chan","navigationEndpoint":{"browseEndpoint":{"browseId":"UCchan"}}}]},"lengthText":{"simpleText":"2:0'${1#????}'"},"shortViewCountText":{"simpleText":"2.5M views"},"publishedTimeText":{"simpleText":"1 year ago"},"channelThumbnailSupportedRenderers":{"thumbnails":[{"url":"https://yt3.test/a.jpg"}]}}}'; }
 chan() { echo '{"channelRenderer":{"channelId":"'$1'","title":{"simpleText":"'"$2"'"},"videoCountText":{"simpleText":"1.2M subscribers"}}}'; }
 more() { echo '{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"'$1'"}}}}'; }
 many() { for i in $(seq $1 $2); do printf '%s,' "$(found $i)"; done; }
+# something is wrong: with everything, or with what has this in it
+if [ -f "$HOME/fail" ]; then
+  read -r code what < "$HOME/fail"
+  case "$last $([ -z "$body" ] || cat "$body")" in *"$what"*)
+    case $code in
+      said:*) echo "${code#said:}" >&2; exit 22 ;;
+      page) cat "$HOME/page"; exit 0 ;;
+      gives:*) echo "${code#gives:}"; exit 0 ;;
+      *) exit "$code" ;;
+    esac ;;
+  esac
+fi
+# pictures
+case $last in https://yt3.test/*) cp "$HOME/Pictures/Trip/a 2.png" "$out"; exit ;; esac
 # without an account
 case "$jar$last" in https://www.youtube.com/youtubei/v1/*)
   b=$(cat); echo "public $b" >> "$HOME/calls"
   case $b in
     *--exec*) exit 22 ;;
+    *'"continuation":"PP"'*) echo '{"onResponseReceivedActions":[{"continuationItems":[{"lockupViewModel":{"contentId":"abcdefghi_7","metadata":{"lockupMetadataViewModel":{"title":{"content":"Video 7"}}}}}]}]}' ;;
+    *VLPLgone*) echo '{}' ;;
     *'"continuation":"P2"'*) echo '{"onResponseReceivedCommands":[{"continuationItems":['"$(many 10025 10048) $(more P3)"']}]}' ;;
     *'"continuation":"P3"'*) echo '{"onResponseReceivedCommands":[{"continuationItems":['"$(found 10049)"']}]}' ;;
     *EgIQAg*) echo '{"contents":[{"channelRenderer":{"channelId":"UCchan","title":{"simpleText":"Chan"},"videoCountText":{"simpleText":"1.2M subscribers"}}}]}' ;;
     *UCchan*) echo '{"metadata":{"channelMetadataRenderer":{"title":"The Channel"}},"header":{"metadataRows":[{"text":{"content":"1.2M subscribers"}}]},"contents":[{"tabRenderer":{"title":"Videos","selected":true,"content":['"$(found 10001)"']}},{"tabRenderer":{"title":"Playlists"}}'"$(case $b in *'"query":"in it"'*) echo ",$(found 10007)" ;; esac)"']}' ;;
-    *VLPLpublic*) echo '{"header":{"pageTitle":"Public"},"contents":{"playlistVideoListRenderer":['"$(listed 1)"']}}' ;;
+    *VLPLpublic*) echo '{"header":{"pageTitle":"Public"},"contents":{"playlistVideoListRenderer":['"$(listed 1),$(more PP)"']}}' ;;
     *'"query"'*) echo '{"contents":['"$(many 10001 10024) $(more P2)"']}' ;;
   esac
   exit 0 ;;
 esac
 grep -q SAPISID "$jar" || exit 22
 cp "$jar" "$new"; echo "# renewed" >> "$new"
-page() { echo '<script>ytcfg.set({"SESSION_INDEX":"0","INNERTUBE_CLIENT_VERSION":"2.1"});var ytInitialData = '"$1"';</script>'; }
+page() { echo '<script>ytcfg.set({"SESSION_INDEX":"0","INNERTUBE_CLIENT_VERSION":"2.1","DATASYNC_ID":"'"$(cat "$HOME/ids" 2>/dev/null)"'"});var ytInitialData = '"$1"';</script>'; }
 video() { echo '{"lockupViewModel":{"contentId":"abcdefghijk","metadata":{"lockupMetadataViewModel":{"title":{"content":"'"$1"'"}}}}}'; }
 case $last in
   https://www.youtube.com/) page '{"contents":['"$(video "For You"),$(more FEED2)"']}' ;;
@@ -164,7 +239,7 @@ case $last in
   */feed/playlists) page '{"contents":[{"lockupViewModel":{"contentId":"PLone","contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST","metadata":{"lockupMetadataViewModel":{"title":{"content":"My Mix"}}}}}]}' ;;
   */playlist\?list=PLone) page '{"contents":{"playlistVideoListRenderer":{"contents":['"$(listed 1),$(listed 2)"',{"continuationItemRenderer":{"continuationCommand":{"token":"MORE"}}}]}}}' ;;
   */youtubei/v1/*)
-    grep -q '^Authorization: SAPISIDHASH [0-9]*_[0-9a-f]*$' "$head" || exit 22
+    grep -q '^Authorization: SAPISIDHASH [0-9]*_[0-9a-f]*\(_u\)*$' "$head" || exit 22
     method=${last#*/v1/}; method=${method%\?*}
     echo "$method $(cat "$body")" >> "$HOME/calls"
     case $method in
@@ -238,6 +313,7 @@ pub fn stage() -> Stage {
     for (k, v) in [("HOME", ""), ("XDG_CONFIG_HOME", ".config"), ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".data")] {
         std::env::set_var(k, home.join(v));
     }
+    glib::set_prgname(Some("splash-media"));
     adw::init().expect("a display");
     let app = adw::Application::builder().application_id("com.splashos.Media.Test").flags(gio::ApplicationFlags::NON_UNIQUE).build();
     app.connect_startup(gui::startup);
@@ -260,11 +336,11 @@ pub fn stage() -> Stage {
         let answer = if last.starts_with("ytsearch24:") {
             Ok(r#"{"entries":[{"url":"https://www.youtube.com/watch?v=1","title":"Online & Video","channel":"Somebody","duration":90},{"url":"https://www.youtube.com/watch?v=2","title":"Gone","channel":"Nobody","duration":61}]}"#.to_string())
         } else if last.ends_with("v=1") || last.ends_with("v=3") {
-            Ok(format!(r#"{{"title":"Online & Video","url":"http://127.0.0.1:{port}/x.mkv","channel":"Somebody","channel_id":"UCchan","chapters":[{{"start_time":0,"title":"One"}},{{"start_time":20,"title":"Two"}},{{"start_time":60,"title":"Three"}}],"subtitles":{{"de":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt","name":"German"}}]}},"automatic_captions":{{"en-orig":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt","name":"English"}}],"af":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt"}}]}}}}"#))
+            Ok(format!(r#"{{"title":"Online & Video","url":"http://127.0.0.1:{port}/x.mkv","channel":"Somebody","channel_id":"UCchan","thumbnail":"https://yt3.test/v.jpg","http_headers":{{"User-Agent":"Agent","Referer":"https://site.test/"}},"chapters":[{{"start_time":0,"title":"One"}},{{"start_time":20,"title":"Two"}},{{"start_time":60,"title":"Three"}}],"subtitles":{{"de":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt","name":"German"}}]}},"automatic_captions":{{"en-orig":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt","name":"English"}}],"af":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt"}}]}}}}"#))
         } else {
             Err("Video unavailable".to_string())
         };
-        glib::timeout_add_local_once(Duration::from_millis(100), move || reply(answer.map(String::into_bytes)));
+        glib::timeout_add_local_once(Duration::from_millis(500), move || reply(answer.map(String::into_bytes)));
         None
     });
     Stage { history: home.join(".data/splash-media/history.json"), app, home, music, shots, film, ask, asked }
@@ -275,6 +351,16 @@ impl Stage {
         let w = gui::Window::new(&self.app, prefs::read(&prefs::path()), History::open(self.history.clone()), self.ask.clone(), &[("ao", "null")]).unwrap();
         w.window.present();
         w
+    }
+
+    /// Full screen takes a window manager; None: there is no kwin_x11.
+    pub fn manager(&self) -> Option<std::process::Child> {
+        let quiet = std::process::Stdio::null;
+        let run = self.home.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let k = Command::new(glib::find_program_in_path("kwin_x11")?).env("XDG_RUNTIME_DIR", run).env("KWIN_COMPOSE", "N").stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn().ok();
+        settle(2500);
+        k
     }
 
     /// Puts the made-up curl before the real one.

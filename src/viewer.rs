@@ -200,10 +200,10 @@ pub struct Viewer {
     pub at: Cell<usize>,
     /// how long a picture stays in a slideshow
     pub seconds: Cell<u32>,
-    controls: gtk::Revealer,
+    pub controls: gtk::Revealer,
     header: gtk::Revealer,
-    previous: gtk::Button,
-    next: gtk::Button,
+    pub previous: gtk::Button,
+    pub next: gtk::Button,
     failed: adw::StatusPage,
     busy: gtk::Spinner,
     /// what was read: this one and the ones beside it

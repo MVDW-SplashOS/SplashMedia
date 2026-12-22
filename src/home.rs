@@ -716,6 +716,8 @@ pub struct Endless {
     turn: Cell<u32>,
     /// how often there was nothing new
     repeated: Cell<u32>,
+    /// to be shown from the top
+    fresh: Cell<bool>,
     /// whose the videos are goes without saying
     pub one_channel: Cell<bool>,
 }
@@ -727,7 +729,7 @@ impl Endless {
         let busy = gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).css_classes(["osd", "more-coming"]).halign(gtk::Align::Center).valign(gtk::Align::End).margin_bottom(12).visible(false).can_target(false).build();
         let view = gtk::Overlay::builder().child(&scroller).build();
         view.add_overlay(&busy);
-        let e = Rc::new(Endless { store, view, scroller, busy, next: RefCell::default(), turn: Cell::new(0), repeated: Cell::new(0), one_channel: Cell::new(false) });
+        let e = Rc::new(Endless { store, view, scroller, busy, next: RefCell::default(), turn: Cell::new(0), repeated: Cell::new(0), fresh: Cell::new(false), one_channel: Cell::new(false) });
         let a = e.scroller.vadjustment();
         let me = Rc::downgrade(&e);
         a.connect_value_changed(move |_| {
@@ -751,12 +753,24 @@ impl Endless {
         e
     }
 
+    /// Once GTK knows how long the list is: after the next frame.
     fn look_soon(self: &Rc<Self>) {
-        let me = Rc::downgrade(self);
-        glib::timeout_add_local_once(Duration::from_millis(50), move || {
-            if let Some(e) = me.upgrade() {
-                e.look();
+        let (me, frames) = (Rc::downgrade(self), Cell::new(0));
+        self.scroller.add_tick_callback(move |_, _| {
+            let Some(e) = me.upgrade() else { return glib::ControlFlow::Break };
+            match frames.replace(frames.get() + 1) {
+                0 => return glib::ControlFlow::Continue,
+                // the grid keeps its place, whatever is in it, and only
+                // listens once it is there
+                1 if e.fresh.replace(false) => e.scroller.vadjustment().set_value(0.0),
+                1 => {}
+                2 => return glib::ControlFlow::Continue,
+                _ => {
+                    e.look();
+                    return glib::ControlFlow::Break;
+                }
             }
+            glib::ControlFlow::Continue
         });
     }
 
@@ -767,7 +781,7 @@ impl Endless {
         self.repeated.set(0);
         let all: Vec<_> = cards.into_iter().map(|c| self.card(c)).collect();
         self.store.splice(0, self.store.n_items(), &all);
-        self.scroller.vadjustment().set_value(0.0);
+        self.fresh.set(true);
         // as long as the one before: GTK has nothing to tell
         self.look_soon();
     }
@@ -779,7 +793,7 @@ impl Endless {
     /// Asks for more when the end is near.
     fn look(self: &Rc<Self>) {
         let a = self.scroller.vadjustment();
-        if self.busy.is_visible() || !self.scroller.is_mapped() || a.page_size() < 1.0 || a.upper() - a.value() > a.page_size() * 2.5 {
+        if self.fresh.get() || self.busy.is_visible() || !self.scroller.is_mapped() || a.page_size() < 1.0 || a.upper() - a.value() > a.page_size() * 2.5 {
             return;
         }
         let Some(next) = self.next.borrow().clone() else { return };
@@ -801,18 +815,20 @@ impl Endless {
             }
             let Some(e) = me.upgrade().filter(|e| e.turn.get() == turn) else { return };
             e.busy.set_visible(false);
-            if let Ok(p) = r {
-                let known: std::collections::HashSet<String> = e.store.iter::<glib::BoxedAnyObject>().flatten().map(|b| b.borrow::<Card>().key()).collect();
-                let new: Vec<_> = p.items.iter().map(Card::found).filter(|c| !known.contains(&c.key())).map(|c| e.card(c)).collect();
-                // YouTube repeats itself: that is the end
-                let again = e.repeated.get() + 1;
-                e.repeated.set(if new.is_empty() { again } else { 0 });
-                let nothing = new.is_empty();
-                e.next.replace(p.more.filter(|_| e.repeated.get() < 4));
-                e.store.extend_from_slice(&new);
-                if nothing {
-                    e.look();
-                }
+            let Ok(p) = r else {
+                // somebody may wait at the end of it
+                return e.look();
+            };
+            let known: std::collections::HashSet<String> = e.store.iter::<glib::BoxedAnyObject>().flatten().map(|b| b.borrow::<Card>().key()).collect();
+            let new: Vec<_> = p.items.iter().map(Card::found).filter(|c| !known.contains(&c.key())).map(|c| e.card(c)).collect();
+            // YouTube repeats itself: that is the end
+            let again = e.repeated.get() + 1;
+            e.repeated.set(if new.is_empty() { again } else { 0 });
+            let nothing = new.is_empty();
+            e.next.replace(p.more.filter(|_| e.repeated.get() < 4));
+            e.store.extend_from_slice(&new);
+            if nothing {
+                e.look();
             }
         });
     }
@@ -1387,7 +1403,7 @@ fn grid(store: &gio::ListStore, pictures: &Rc<Pictures>, hands: &Rc<Hands>) -> g
 
 #[cfg(test)]
 mod tests {
-    use super::card_width;
+    use super::*;
 
     #[test]
     fn widths() {
@@ -1397,5 +1413,30 @@ mod tests {
             let w = card_width(page);
             assert!((220..480).contains(&w) && w + 16 <= page - 24, "{page}: {w}");
         }
+    }
+
+    #[test]
+    fn cards() {
+        let p = |id: &str, count| Playlist { place: Place::YouTube(id.into()), title: "L".into(), entries: vec![], count, picture: String::new(), editable: false };
+        let who = Who { id: "UCa".into(), name: "Chan".into(), about: "3 subscribers".into(), picture: "https://i/a".into() };
+        let (list, chan) = (Card::list(&p("PL1", 0)), Card::channel(&who));
+        assert_eq!((list.says().as_str(), chan.says().as_str()), ("Playlist · YouTube", "Channel · YouTube"));
+        assert!(list.key().contains("PL1") && chan.key() == "UCa" && list.key() != Card::list(&p("PL2", 0)).key());
+        assert!(list.entries().is_empty() && chan.entries().is_empty() && chan.remembered().is_none());
+        let found = |count| Card::found(&Found::Playlist(p("PL1", count), "Chan".into()));
+        assert_eq!((found(0).length.as_str(), found(1).length.as_str(), found(7).subtitle.as_str()), ("Playlist", "1 item", "Chan"));
+        assert_eq!(Card::found(&Found::Channel(who)).title, "Chan");
+        // a video there, for a playlist
+        let v = Card { title: "V".into(), subtitle: "Chan".into(), source: Source::Web("https://i/v".into()), uris: vec!["https://www.youtube.com/watch?v=a".into()], ..Default::default() };
+        let e = v.entries().remove(0);
+        assert_eq!((e.title.as_str(), e.artist.as_str(), e.picture.as_str(), v.says().as_str()), ("V", "Chan", "https://i/v", "Video · YouTube"));
+        // and back from the history
+        let seen = Card::seen(&list.remembered().unwrap()).unwrap();
+        assert_eq!(seen.what, What::List(Place::YouTube("PL1".into())));
+        let here = std::env::temp_dir();
+        let file = Card { what: What::List(Place::File(here.clone())), ..Default::default() };
+        assert_eq!(Card::seen(&file.remembered().unwrap()).unwrap().what, What::List(Place::File(here)));
+        let gone = Card { what: What::List(Place::File("/none.m3u8".into())), ..Default::default() };
+        assert!(Card::seen(&gone.remembered().unwrap()).is_none());
     }
 }
