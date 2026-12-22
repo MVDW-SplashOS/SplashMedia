@@ -95,6 +95,7 @@ impl Window {
         let settings = Settings::open("splash-media");
         let history = Rc::new(history);
         let slideshow = prefs.slideshow as u32;
+        web::allow_cookies(prefs.cookies);
         let player = Player::new(prefs, history.clone(), ask.clone(), extra)?;
         player.mpv.set("volume", &settings.int("volume", 100).clamp(0, 100).to_string());
 
@@ -201,6 +202,7 @@ impl Window {
 
     fn set_prefs(&self, p: Prefs) {
         self.viewer.seconds.set(p.slideshow as u32);
+        web::allow_cookies(p.cookies);
         self.player.set_prefs(p);
     }
 

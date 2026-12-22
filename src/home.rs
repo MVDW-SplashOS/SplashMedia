@@ -165,7 +165,7 @@ pub struct Home {
     web_status: adw::StatusPage,
     history: Rc<History>,
     ask: Ask,
-    asking: RefCell<Option<gio::Subprocess>>,
+    asking: RefCell<Option<web::Job>>,
     turn: Cell<u32>,
     scanning: Cell<bool>,
     hands: Rc<Hands>,
@@ -717,7 +717,7 @@ impl Home {
             };
             h.say(title, &text, false);
         });
-        self.asking.replace(p);
+        self.asking.replace(Some(p));
     }
 }
 

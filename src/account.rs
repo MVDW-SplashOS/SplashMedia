@@ -6,8 +6,8 @@
 //!
 //! Changing a playlist is what YouTube's own website sends for it.
 //!
-//! The session is only used for this. Searching and playing stay
-//! anonymous (yt-dlp does not get it).
+//! The session is only used for this. Searching and playing do
+//! without it (yt-dlp does not get it; see web.rs).
 
 use crate::playlists::{Entry, Place, Playlist};
 use crate::web::Video;

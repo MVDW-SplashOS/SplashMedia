@@ -158,6 +158,10 @@ fn main() {
     std::fs::write(shots.join("Trip/b.jpg"), "no picture").unwrap();
     std::fs::create_dir_all(home.join(".config")).unwrap();
     std::fs::write(home.join(".config/user-dirs.dirs"), "XDG_VIDEOS_DIR=\"$HOME/Videos\"\nXDG_MUSIC_DIR=\"$HOME/Music\"\nXDG_PICTURES_DIR=\"$HOME/Pictures\"\n").unwrap();
+    // the default browser
+    std::fs::create_dir_all(home.join(".data/applications")).unwrap();
+    std::fs::write(home.join(".data/applications/firefox-test.desktop"), "[Desktop Entry]\nType=Application\nName=Firefox\nExec=true %u\nMimeType=x-scheme-handler/https;\n").unwrap();
+    std::fs::write(home.join(".config/mimeapps.list"), "[Default Applications]\nx-scheme-handler/https=firefox-test.desktop\n").unwrap();
     for (k, v) in [("HOME", ""), ("XDG_CONFIG_HOME", ".config"), ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".data")] {
         std::env::set_var(k, home.join(v));
     }
@@ -173,9 +177,14 @@ fn main() {
     let ask: web::Ask = Rc::new(move |args, reply| {
         a.borrow_mut().push(args.iter().map(|s| s.to_string()).collect());
         let last = args.last().unwrap().to_string();
+        // YouTube wants to know who it is
+        if last.ends_with("v=3") && args[0] != "--cookies-from-browser" {
+            glib::timeout_add_local_once(Duration::from_millis(100), move || reply(Err("Sign in to confirm you’re not a bot. Use --cookies-from-browser".into())));
+            return None;
+        }
         let answer = if last.starts_with("ytsearch24:") {
             Ok(r#"{"entries":[{"url":"https://www.youtube.com/watch?v=1","title":"Online & Video","channel":"Somebody","duration":90},{"url":"https://www.youtube.com/watch?v=2","title":"Gone","channel":"Nobody","duration":61}]}"#.to_string())
-        } else if last.ends_with("v=1") {
+        } else if last.ends_with("v=1") || last.ends_with("v=3") {
             Ok(format!(r#"{{"title":"Online & Video","url":"http://127.0.0.1:{port}/x.mkv"}}"#))
         } else {
             Err("Video unavailable".to_string())
@@ -478,6 +487,18 @@ fn main() {
     w.play(&found[0]);
     until("the online video", || p.position.get() > 0.5 && p.now.borrow().uri == found[0].uris[0]);
     assert_eq!(p.now.borrow().title, "Online & Video");
+    // with the cookies of the default browser, and only after it was asked for
+    let last = |n: usize| asked.borrow().iter().rev().nth(n).unwrap().clone();
+    assert_ne!(last(0)[0], "--cookies-from-browser");
+    p.open(&["https://www.youtube.com/watch?v=3".into()]);
+    until("the video that wants a sign-in", || p.position.get() > 0.5 && p.now.borrow().uri.ends_with("v=3"));
+    assert_eq!(last(0)[..2], ["--cookies-from-browser", "firefox"]);
+    assert!(last(1)[0] != "--cookies-from-browser" && last(1)[..] == last(0)[2..]);
+    // from now on at once; other sites never get to it
+    p.open(&["https://www.youtube.com/watch?v=1".into()]);
+    until("the next one", || last(0)[0] == "--cookies-from-browser" && last(0).last().unwrap().ends_with("v=1"));
+    p.open(&["https://notyoutube.com/v=1".into()]);
+    until("another site", || last(0).last().unwrap().contains("notyoutube") && last(0)[0] != "--cookies-from-browser");
     // one that is gone: said, and back
     w.play(&found[1]);
     until("back at home", || page() == "home" && !p.playing_something());

@@ -29,6 +29,13 @@
             { "value": "best", "title": "The best there is" }
           ],
           "default": "1080"
+        },
+        {
+          "key": "browser-cookies",
+          "type": "switch",
+          "title": "Use Your Browser's Sign-In",
+          "subtitle": "When YouTube asks who you are, with the cookies of your default browser",
+          "default": true
         }
       ]
     },

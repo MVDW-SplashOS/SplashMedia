@@ -14,6 +14,8 @@ pub struct Prefs {
     pub gpu: bool,
     pub resume: bool,
     pub quality: String,
+    /// the default browser's, when YouTube wants a sign-in
+    pub cookies: bool,
     pub audio_language: String,
     pub subtitle_language: String,
     pub subtitle_size: i64,
@@ -40,6 +42,7 @@ pub fn read(path: &Path) -> Prefs {
         gpu: get("gpu").as_bool().unwrap_or(true),
         resume: get("resume").as_bool().unwrap_or(true),
         quality: text("quality"),
+        cookies: get("browser-cookies").as_bool().unwrap_or(true),
         audio_language: text("audio-language"),
         subtitle_language: text("subtitle-language"),
         subtitle_size: get("subtitle-size").as_i64().unwrap_or(100).clamp(50, 300),

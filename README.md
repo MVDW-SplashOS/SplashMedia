@@ -36,7 +36,13 @@ in on Google's own page, and Media reads youtube.com with that session,
 as a browser does. When YouTube changes its pages, `src/account.rs` has to
 follow. The session comes from SplashOS's accounts service
 (`com.splashos.Accounts`, in SplashSettings), which has only YouTube's cookies.
-Searching and playing do not use them.
+Searching and playing do not use those.
+
+When YouTube wants to see that you are "not a bot", yt-dlp gets the cookies of
+your default browser (`--cookies-from-browser`; Surf, Firefox, Chrome,
+Chromium, Brave, Edge, Vivaldi, Opera and some made from Firefox), until Media
+closes. What you play is then played as you. A switch in its settings turns
+that off.
 
 Changing a playlist sends what the scripts of youtube.com send (create, delete,
 add, remove, move, rename); there is no promise from YouTube that this stays

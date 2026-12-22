@@ -1,9 +1,16 @@
 //! Online videos, through yt-dlp: searching YouTube, and finding the streams
 //! behind the address of a page. Nothing is asked before the user does.
+//!
+//! It asks without an account. When YouTube wants to see that somebody is
+//! signed in ("confirm you're not a bot"), yt-dlp gets the cookies of the
+//! default browser, from then until Media ends.
 
 use gtk::{gio, glib};
+use gtk::prelude::*;
 use serde_json::Value;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
+use std::path::Path;
 use std::rc::Rc;
 
 pub type Reply = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
@@ -54,6 +61,110 @@ fn explain(stderr: &str) -> String {
     if line.is_empty() { "The video could not be opened.".into() } else { line.to_string() }
 }
 
+/// The user lets it (Settings), and YouTube asked for it.
+struct Cookies {
+    allowed: Cell<bool>,
+    needed: Cell<bool>,
+}
+
+thread_local! {
+    static COOKIES: Cookies = const { Cookies { allowed: Cell::new(true), needed: Cell::new(false) } };
+}
+
+pub fn allow_cookies(yes: bool) {
+    COOKIES.with(|c| c.allowed.set(yes));
+}
+
+/// What to call a browser for yt-dlp, by the name of its desktop file.
+pub fn browser(id: &str, home: &Path, data: &Path) -> Option<String> {
+    let id = id.trim_end_matches(".desktop");
+    let low = id.to_ascii_lowercase();
+    if low.starts_with("com.splashos.surf") {
+        return Some(format!("chromium:{}", data.join("surf-browser/profile").display()));
+    }
+    let flatpak = home.join(".var/app").join(id);
+    // made from Firefox: yt-dlp does not know where they are
+    for (name, dir) in [("librewolf", ".librewolf"), ("zen", ".zen"), ("waterfox", ".waterfox"), ("floorp", ".floorp")] {
+        if low.contains(name) {
+            let dir = [flatpak.join(dir), home.join(dir)].into_iter().find(|d| d.is_dir())?;
+            return Some(format!("firefox:{}", dir.display()));
+        }
+    }
+    // it finds Firefox as a Flatpak too
+    if low.contains("firefox") {
+        return Some("firefox".into());
+    }
+    let (_, name, dir) = [("chromium", "chromium", "chromium"), ("chrome", "chrome", "google-chrome"), ("brave", "brave", "BraveSoftware/Brave-Browser"), ("edge", "edge", "microsoft-edge"), ("vivaldi", "vivaldi", "vivaldi"), ("opera", "opera", "opera")].into_iter().find(|b| low.contains(b.0))?;
+    let inside = flatpak.join("config").join(dir);
+    Some(if inside.is_dir() { format!("{name}:{}", inside.display()) } else { name.into() })
+}
+
+/// Something yt-dlp is asked, which can take two turns.
+#[derive(Clone, Default)]
+pub struct Job(Rc<(RefCell<Option<gio::Subprocess>>, Cell<bool>)>);
+
+impl Job {
+    pub fn force_exit(&self) {
+        self.0 .1.set(true);
+        if let Some(p) = self.0 .0.take() {
+            p.force_exit();
+        }
+    }
+}
+
+/// Asks YouTube, or another site; as the user when YouTube insists.
+fn ask_site(ask: &Ask, args: Vec<String>, youtube: bool, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) -> Job {
+    let job = Job::default();
+    let run = |ask: &Ask, args: &[String], cookies: Option<&str>, reply: Reply| {
+        let mut all: Vec<&str> = cookies.map_or(vec![], |c| vec!["--cookies-from-browser", c]);
+        all.extend(args.iter().map(String::as_str));
+        ask(&all, reply)
+    };
+    // (looked up each time: the user may choose another one)
+    let app = if youtube && COOKIES.with(|c| c.allowed.get()) { gio::AppInfo::default_for_uri_scheme("https") } else { None };
+    let name = app.as_ref().map(|a| a.name().to_string());
+    let from = app.and_then(|a| browser(&a.id()?, &glib::home_dir(), &glib::user_data_dir()));
+    if let Some(b) = from.as_deref().filter(|_| COOKIES.with(|c| c.needed.get())) {
+        let p = run(ask, &args, Some(b), Box::new(move |r| done(r.map_err(|e| sign_in(e, name.as_deref(), true)))));
+        job.0 .0.replace(p);
+        return job;
+    }
+    let (j, a) = (job.clone(), ask.clone());
+    let first = args.clone();
+    let p = run(ask, &first, None, Box::new(move |r| {
+        let Err(e) = r else { return done(r) };
+        if !youtube || !wants_sign_in(&e) || j.0 .1.get() {
+            return done(Err(e));
+        }
+        let Some(b) = from else { return done(Err(sign_in(e, name.as_deref(), false))) };
+        let p = run(&a, &args, Some(&b), Box::new(move |r| {
+            if r.is_ok() {
+                COOKIES.with(|c| c.needed.set(true));
+            }
+            done(r.map_err(|e| sign_in(e, name.as_deref(), true)))
+        }));
+        j.0 .0.replace(p);
+    }));
+    job.0 .0.replace(p);
+    job
+}
+
+fn wants_sign_in(e: &str) -> bool {
+    e.contains("Sign in to confirm") || e.contains("LOGIN_REQUIRED")
+}
+
+/// What the user can do about it. `known`: its cookies can be read.
+fn sign_in(e: String, browser: Option<&str>, known: bool) -> String {
+    if !wants_sign_in(&e) && !e.contains("cookies database") {
+        return e;
+    }
+    match browser {
+        Some(b) if known => format!("YouTube wants you to sign in. Do that on youtube.com in {b}, your default browser, and try again."),
+        Some(b) => format!("YouTube wants you to sign in, and Media cannot read the cookies of {b}. Choose another default browser."),
+        None => "YouTube wants you to sign in. Media can use your browser's cookies for that: see its settings.".into(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Video {
     pub url: String,
@@ -79,9 +190,9 @@ fn list(json: &[u8]) -> Vec<Video> {
 }
 
 /// Searches YouTube.
-pub fn search(ask: &Ask, words: &str, done: impl FnOnce(Result<Vec<Video>, String>) + 'static) -> Option<gio::Subprocess> {
+pub fn search(ask: &Ask, words: &str, done: impl FnOnce(Result<Vec<Video>, String>) + 'static) -> Job {
     let what = format!("ytsearch24:{words}");
-    ask(&["--flat-playlist", "--dump-single-json", "--", &what], Box::new(move |r| done(r.map(|j| list(&j)))))
+    ask_site(ask, ["--flat-playlist", "--dump-single-json", "--", &what].map(String::from).into(), true, move |r| done(r.map(|j| list(&j))))
 }
 
 /// The address of a page, which mpv cannot play by itself.
@@ -127,12 +238,15 @@ fn streams(json: &[u8]) -> Result<Streams, String> {
     Ok(Streams { source: edl(&urls), title: s(&v["title"]), picture: s(&v["thumbnail"]), agent: s(&h["User-Agent"]), referrer: s(&h["Referer"]) })
 }
 
-pub fn find(ask: &Ask, url: &str, quality: &str, done: impl FnOnce(Result<Streams, String>) + 'static) -> Option<gio::Subprocess> {
+pub fn find(ask: &Ask, url: &str, quality: &str, done: impl FnOnce(Result<Streams, String>) + 'static) -> Job {
     let format = match quality.parse::<u32>() {
         Ok(h) => format!("bv*[height<=?{h}]+ba/b[height<=?{h}]/bv*+ba/b"),
         Err(_) => "bv*+ba/b".into(),
     };
-    ask(&["--no-playlist", "--dump-single-json", "--format", &format, "--", url], Box::new(move |r| done(r.and_then(|j| streams(&j)))))
+    // (nobody else gets to see that there is a browser with cookies)
+    let host = url.split_once("://").map_or("", |(_, r)| r.split(['/', '?', '#', ':']).next().unwrap_or(""));
+    let youtube = ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|y| host == *y || host.strip_suffix(y).is_some_and(|h| h.ends_with('.')));
+    ask_site(ask, ["--no-playlist", "--dump-single-json", "--format", &format, "--", url].map(String::from).into(), youtube, move |r| done(r.and_then(|j| streams(&j))))
 }
 
 #[cfg(test)]
@@ -160,6 +274,24 @@ mod tests {
         assert_eq!(streams(br#"{"title":"T","url":"https://one"}"#).unwrap().source, "https://one");
         assert!(streams(br#"{"url":"file:///etc/passwd"}"#).is_err());
         assert!(streams(b"{}").is_err());
+    }
+
+    #[test]
+    fn browsers() {
+        let home = std::env::temp_dir().join(format!("splash-media-browsers-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".var/app/com.google.Chrome/config/google-chrome")).unwrap();
+        std::fs::create_dir_all(home.join(".librewolf")).unwrap();
+        let b = |id: &str| browser(id, &home, Path::new("/d"));
+        for (id, name) in [("firefox-esr.desktop", "firefox"), ("org.mozilla.firefox.desktop", "firefox"), ("google-chrome.desktop", "chrome"), ("org.chromium.Chromium.desktop", "chromium"), ("brave-browser.desktop", "brave"), ("microsoft-edge.desktop", "edge"), ("vivaldi-stable.desktop", "vivaldi"), ("com.splashos.Surf.desktop", "chromium:/d/surf-browser/profile")] {
+            assert_eq!(b(id).as_deref(), Some(name));
+        }
+        assert_eq!(b("com.google.Chrome.desktop"), Some(format!("chrome:{}/.var/app/com.google.Chrome/config/google-chrome", home.display())));
+        assert_eq!(b("librewolf.desktop"), Some(format!("firefox:{}/.librewolf", home.display())));
+        assert_eq!(b("org.gnome.Epiphany.desktop"), None);
+        let _ = std::fs::remove_dir_all(home);
+        let bot = "Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies";
+        assert!(sign_in(bot.into(), Some("Firefox"), true).contains("youtube.com in Firefox"));
+        assert_eq!(sign_in("Video unavailable".into(), Some("Firefox"), true), "Video unavailable");
     }
 
     #[test]

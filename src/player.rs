@@ -76,7 +76,7 @@ pub struct Player {
     ask: Ask,
     /// title and picture of online videos, by address
     known: RefCell<HashMap<String, (String, String)>>,
-    looking: RefCell<Option<gio::Subprocess>>,
+    looking: RefCell<Option<web::Job>>,
     /// stopped by us: not an error to show
     quiet: Cell<bool>,
     syncing: Cell<bool>,
@@ -477,7 +477,7 @@ impl Player {
             }
             p.mpv.go_on(id);
         });
-        self.looking.replace(p);
+        self.looking.replace(Some(p));
     }
 
     fn stop_looking(&self) {
