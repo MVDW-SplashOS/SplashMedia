@@ -1,0 +1,61 @@
+{
+  "api": 1,
+  "groups": [
+    {
+      "title": "Playback",
+      "settings": [
+        {
+          "key": "resume",
+          "type": "switch",
+          "title": "Remember Where You Stopped",
+          "subtitle": "Keeps a list of what you watched, on this computer only",
+          "default": true
+        },
+        {
+          "key": "gpu",
+          "type": "switch",
+          "title": "Decode Video on the Graphics Card",
+          "subtitle": "Saves power; switch it off when the picture is broken",
+          "default": true
+        },
+        {
+          "key": "quality",
+          "type": "choice",
+          "title": "Quality of Online Videos",
+          "choices": [
+            { "value": "720", "title": "Up to 720p" },
+            { "value": "1080", "title": "Up to 1080p" },
+            { "value": "1440", "title": "Up to 1440p" },
+            { "value": "best", "title": "The best there is" }
+          ],
+          "default": "1080"
+        }
+      ]
+    },
+    {
+      "title": "Languages",
+      "description": "Two-letter codes, the best first: nl,en",
+      "settings": [
+        {
+          "key": "audio-language",
+          "type": "text",
+          "title": "Preferred Audio"
+        },
+        {
+          "key": "subtitle-language",
+          "type": "text",
+          "title": "Preferred Subtitles"
+        },
+        {
+          "key": "subtitle-size",
+          "type": "number",
+          "title": "Subtitle Size",
+          "subtitle": "In percent",
+          "min": 50,
+          "max": 300,
+          "default": 100
+        }
+      ]
+    }
+  ]
+}

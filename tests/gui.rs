@@ -1,0 +1,301 @@
+//! The real window under Xvfb, playing small files ffmpeg makes.
+
+use adw::prelude::*;
+use gtk::{gdk, gio, glib};
+use splash_player::{gui, history::History, library, mpris, prefs, ui, web};
+use std::cell::RefCell;
+use std::path::Path;
+use std::process::Command;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+fn settle(ms: u64) {
+    let ctx = glib::MainContext::default();
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn until(why: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(15);
+    while !f() {
+        assert!(Instant::now() < end, "never: {why}");
+        settle(20);
+    }
+}
+
+fn shot(w: &impl IsA<gtk::Widget>, name: &str) {
+    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+        settle(400);
+        assert!(ui::screenshot(w, &Path::new(&dir).join(format!("{name}.png"))));
+    }
+}
+
+/// Warnings and criticals from GTK fail the test.
+fn strict() {
+    glib::log_set_writer_func(|level, fields| {
+        if matches!(level, glib::LogLevel::Critical | glib::LogLevel::Warning) {
+            let msg = fields.iter().find(|f| f.key() == "MESSAGE").and_then(|f| f.value_str()).unwrap_or("").to_string();
+            if !["portal", "Vulkan", "EGL", "a11y", "accessib", "dconf", "AdwClamp"].iter().any(|s| msg.contains(s)) {
+                eprintln!("GTK complained: {msg}");
+                std::process::abort();
+            }
+        }
+        glib::LogWriterOutput::Handled
+    });
+}
+
+fn ffmpeg(args: &str, out: &Path) {
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let ok = Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-y"]).args(args.split_whitespace()).arg(out).status().unwrap().success();
+    assert!(ok, "ffmpeg {args}");
+}
+
+/// Serves one file for as long as the test runs.
+fn serve(file: &Path) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let body = std::fs::read(file).unwrap();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut b = [0; 4096];
+            let _ = s.read(&mut b);
+            let _ = write!(s, "HTTP/1.0 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        }
+    });
+    port
+}
+
+fn main() {
+    strict();
+    // a failure ends the test at once: mpv's threads would keep it alive
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        hook(i);
+        std::process::exit(101);
+    }));
+    let home = std::env::temp_dir().join(format!("splash-player-home-{}", std::process::id()));
+    let (videos, music) = (home.join("Videos"), home.join("Music"));
+    std::fs::create_dir_all(&videos).unwrap();
+    std::fs::write(home.join("s.srt"), "1\n00:00:00,000 --> 00:01:30,000\nHello from the subtitles\n").unwrap();
+    std::fs::write(home.join("c.txt"), ";FFMETADATA1\ntitle=The Test Film\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=30\ntitle=Begin_ning\n[CHAPTER]\nTIMEBASE=1/1\nSTART=30\nEND=90\ntitle=Middle\n").unwrap();
+    let h = home.display().to_string();
+    let film = videos.join("film_one.mkv");
+    ffmpeg(&format!("-f lavfi -i testsrc2=s=640x360:r=25:d=90 -f lavfi -i sine=440:d=90 -f lavfi -i sine=880:d=90 -i {h}/s.srt -i {h}/c.txt -map 0 -map 1 -map 2 -map 3 -map_metadata 4 -map_chapters 4 -c:v mpeg4 -q:v 8 -c:a flac -c:s srt -disposition:s:0 0 -metadata:s:a:0 language=eng -metadata:s:a:1 language=nld -metadata:s:s:0 language=eng"), &film);
+    ffmpeg("-f lavfi -i mandelbrot=s=640x360:r=25 -t 5 -c:v mpeg4", &videos.join("Trip/day 2.mkv"));
+    ffmpeg("-f lavfi -i sine=300:d=70 -metadata title=Song -metadata artist=Singer", &music.join("Band/Record/01 song.flac"));
+    ffmpeg("-f lavfi -i sine=500:d=70 -metadata title=Other -metadata artist=Singer", &music.join("Band/Record/02 other.flac"));
+    ffmpeg("-f lavfi -i gradients=s=300x300:d=1 -frames:v 1 -update 1", &music.join("Band/Record/cover.jpg"));
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::fs::write(home.join(".config/user-dirs.dirs"), "XDG_VIDEOS_DIR=\"$HOME/Videos\"\nXDG_MUSIC_DIR=\"$HOME/Music\"\nXDG_PICTURES_DIR=\"$HOME/Pictures\"\n").unwrap();
+    for (k, v) in [("HOME", ""), ("XDG_CONFIG_HOME", ".config"), ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".data")] {
+        std::env::set_var(k, home.join(v));
+    }
+    adw::init().expect("a display");
+    let app = adw::Application::builder().application_id("com.splashos.Player.Test").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.connect_startup(gui::startup);
+    app.register(gio::Cancellable::NONE).unwrap();
+
+    // a yt-dlp that knows one video
+    let port = serve(&film);
+    let asked: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
+    let a = asked.clone();
+    let ask: web::Ask = Rc::new(move |args, reply| {
+        a.borrow_mut().push(args.iter().map(|s| s.to_string()).collect());
+        let last = args.last().unwrap().to_string();
+        let answer = if last.starts_with("ytsearch24:") {
+            Ok(r#"{"entries":[{"url":"https://www.youtube.com/watch?v=1","title":"Online & Video","channel":"Somebody","duration":90},{"url":"https://www.youtube.com/watch?v=2","title":"Gone","channel":"Nobody","duration":61}]}"#.to_string())
+        } else if last.ends_with("v=1") {
+            Ok(format!(r#"{{"title":"Online & Video","url":"http://127.0.0.1:{port}/x.mkv"}}"#))
+        } else {
+            Err("Video unavailable".to_string())
+        };
+        glib::timeout_add_local_once(Duration::from_millis(100), move || reply(answer.map(String::into_bytes)));
+        None
+    });
+    let history = home.join(".data/splash-player/history.json");
+    let make = || {
+        let w = gui::Window::new(&app, prefs::read(&prefs::path()), History::open(history.clone()), ask.clone(), &[("ao", "null")]).unwrap();
+        w.window.present();
+        w
+    };
+    let w = make();
+    let (p, m) = (w.player.clone(), w.home.clone());
+    let page = || w.pages.visible_child_name().unwrap().to_string();
+    let has_class = |c: &str| w.player.controls.child().and_then(|c| c.first_child()).is_some_and(|b| b.has_css_class(c));
+
+    // the media centre
+    until("the files are found", || m.videos.n_items() == 2 && m.music.n_items() == 1);
+    assert_eq!(page(), "home");
+    let titles = |s: &gio::ListStore| m.cards(s, 99).iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+    assert!(titles(&m.videos).contains(&"film one".to_string()) && titles(&m.music) == ["Record"]);
+    assert!(library::picture(&film).is_some_and(|p| p.exists()));
+    settle(1200);
+    shot(&w.window, "home");
+    m.stack.set_visible_child_name("videos");
+    settle(600);
+    shot(&w.window, "videos");
+
+    // a video from a card
+    let card = m.cards(&m.videos, 9).into_iter().find(|c| c.title == "film one").unwrap();
+    w.play(&card);
+    until("the video plays", || p.position.get() > 0.5 && p.now.borrow().video);
+    assert_eq!(page(), "player");
+    let now = p.now.borrow().clone();
+    assert_eq!((now.title.as_str(), now.playing, now.duration.round()), ("The Test Film", true, 90.0));
+    p.poke();
+    assert!(has_class("controls") && p.controls.reveals_child());
+    assert_eq!(w.window.title().as_deref(), Some("The Test Film"));
+    // the picture is really drawn: not one colour
+    settle(500);
+    let picture = gtk::WidgetPaintable::new(Some(&p.page));
+    let snapshot = gtk::Snapshot::new();
+    picture.snapshot(&snapshot, 640.0, 400.0);
+    let texture = w.window.renderer().unwrap().render_texture(snapshot.to_node().expect("something is drawn"), None);
+    // larger than it is: mpv scales
+    assert!(p.area.height() > 400);
+    let mut px = vec![0u8; (texture.width() * texture.height() * 4) as usize];
+    texture.download(&mut px, texture.width() as usize * 4);
+    let colours: std::collections::HashSet<[u8; 3]> = px.chunks(4).map(|c| [c[0] >> 5, c[1] >> 5, c[2] >> 5]).collect();
+    assert!(colours.len() > 20, "{} colours", colours.len());
+    // the test picture is bright: no black grid over it
+    let dark = px.chunks(4).filter(|c| c[..3].iter().all(|v| *v < 24)).count() * 100 / (px.len() / 4);
+    assert!(dark < 20, "{dark}% is black");
+
+    // tracks: subtitles and two languages
+    assert_eq!(p.tracks.n_items(), 2);
+    let state = |n: &str| p.actions.action_state(n).unwrap().str().unwrap_or("").to_string();
+    let sections: Vec<i32> = (0..2).map(|i| p.tracks.item_link(i, "section").unwrap().n_items()).collect();
+    assert_eq!(sections, [3, 2]);
+    p.actions.activate_action("subtitles", Some(&"1".to_variant()));
+    p.actions.activate_action("audio", Some(&"2".to_variant()));
+    until("the tracks change", || state("subtitles") == "1" && state("audio") == "2");
+    p.actions.activate_action("speed", Some(&"1.5".to_variant()));
+    until("the speed", || state("speed") == "1.5");
+    p.actions.activate_action("speed", Some(&"1".to_variant()));
+    p.actions.activate_action("chapter", Some(&"1".to_variant()));
+    until("the chapter", || p.position.get() >= 30.0 && state("chapter") == "1");
+    assert!(p.mpv.number("sub-pos") < 95.0, "above the controls");
+    shot(&w.window, "player");
+
+    // keys
+    assert!(p.key(gdk::Key::space));
+    until("it pauses", || !p.now.borrow().playing);
+    assert_eq!(p.play.icon_name().as_deref(), Some("media-playback-start-symbolic"));
+    let at = p.position.get();
+    p.key(gdk::Key::Right);
+    until("10 seconds on", || p.position.get() > at + 8.0);
+    p.key(gdk::Key::Down);
+    until("softer", || p.volume.value() == 95.0);
+    assert!(!p.key(gdk::Key::x));
+    // paused: the controls stay
+    settle(2800);
+    assert!(p.controls.reveals_child());
+    p.key(gdk::Key::space);
+    until("the controls go", || !p.controls.reveals_child() && !p.header.reveals_child());
+    p.poke();
+    assert!(p.controls.reveals_child());
+
+    // back to the media centre: it plays on
+    p.back.emit_clicked();
+    assert_eq!(page(), "home");
+    assert!(w.mini.reveals_child() && w.mini_title.label() == "The Test Film" && p.now.borrow().playing);
+    m.stack.set_visible_child_name("home");
+    until("continue watching", || m.start.first_child().and_then(|r| r.first_child()).and_downcast::<gtk::Label>().is_some_and(|l| l.label() == "Continue Watching"));
+    settle(700);
+    shot(&w.window, "continue");
+
+    // subtitles from a file go to the video, music makes a playlist
+    p.open_files(&[gio::File::for_path(home.join("s.srt"))]);
+    until("a second subtitle", || p.tracks.item_link(0, "section").unwrap().n_items() == 4);
+    p.open_files(&[gio::File::for_path(&music)]);
+    w.show_player();
+    until("the song", || p.now.borrow().title == "Song" && p.now.borrow().artist == "Singer" && !p.now.borrow().video);
+    assert!(p.now.borrow().first && !p.now.borrow().last);
+    p.page.set_show_sidebar(true);
+    p.key(gdk::Key::Page_Down);
+    until("the other song", || p.now.borrow().title == "Other" && p.now.borrow().last);
+    until("two rows", || p.list.row_at_index(1).is_some_and(|r| r.is_selected()) && p.list.row_at_index(2).is_none());
+    until("it is heard", || p.position.get() > 1.0);
+    shot(&w.window, "music");
+    p.page.set_show_sidebar(false);
+
+    // YouTube
+    w.show_home();
+    m.stack.set_visible_child_name("youtube");
+    m.look_for("--exec x");
+    until("results", || m.found.n_items() == 2);
+    assert_eq!(asked.borrow().last().unwrap()[2..], ["--".to_string(), "ytsearch24:--exec x".to_string()]);
+    shot(&w.window, "youtube");
+    let found = m.cards(&m.found, 9);
+    w.play(&found[0]);
+    until("the online video", || p.position.get() > 0.5 && p.now.borrow().uri == found[0].uris[0]);
+    assert_eq!(p.now.borrow().title, "Online & Video");
+    // one that is gone: said, and back
+    w.play(&found[1]);
+    until("back at home", || page() == "home" && !p.playing_something());
+
+    // it goes on where it stopped, in a new window too
+    p.open(&card.uris);
+    w.show_player();
+    until("it resumes", || p.position.get() > 30.0);
+    p.seek_to(50.0);
+    until("at 50", || p.position.get() >= 50.0);
+    w.window.close();
+    settle(200);
+    let position = History::open(history.clone()).position(&card.uris[0]).unwrap();
+    assert!((50.0..60.0).contains(&position), "{position}");
+    drop((p, m));
+    let w = make();
+    w.play(&card);
+    until("it resumes again", || w.player.position.get() > 45.0);
+
+    // the end, and again
+    w.player.seek_to(89.0);
+    until("the end", || w.player.mpv.get("eof-reached") == true);
+    w.player.toggle();
+    until("from the start", || w.player.now.borrow().playing && w.player.position.get() < 10.0);
+
+    // MPRIS
+    if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        mpris::start(&bus, &w.player, || {}, || {});
+        settle(300);
+        let answer: Rc<RefCell<Option<glib::Variant>>> = Rc::default();
+        let ask = |iface: &str, method: &str, args: Option<glib::Variant>| {
+            answer.replace(None);
+            let a = answer.clone();
+            bus.call(Some("org.mpris.MediaPlayer2.splashplayer"), "/org/mpris/MediaPlayer2", iface, method, args.as_ref(), None, gio::DBusCallFlags::NONE, 3000, gio::Cancellable::NONE, move |r| {
+                a.replace(Some(r.expect("an answer")));
+            });
+            until("D-Bus answers", || answer.borrow().is_some());
+            answer.take().unwrap()
+        };
+        const P: &str = "org.mpris.MediaPlayer2.Player";
+        let get = |n: &str| ask("org.freedesktop.DBus.Properties", "Get", Some((P, n).to_variant())).child_value(0).as_variant().unwrap();
+        assert_eq!(get("PlaybackStatus").str(), Some("Playing"));
+        ask(P, "Pause", None);
+        until("paused over D-Bus", || !w.player.now.borrow().playing);
+        assert_eq!(get("PlaybackStatus").str(), Some("Paused"));
+        ask(P, "Seek", Some((20_000_000i64,).to_variant()));
+        until("sought over D-Bus", || w.player.position.get() >= 20.0);
+        println!("gui: media controls ok");
+    }
+    // a watched film is not offered again; clearing forgets
+    w.show_home();
+    gtk::prelude::WidgetExt::activate_action(&w.window, "win.clear-history", None).unwrap();
+    assert!(w.player.history.unfinished().is_empty());
+
+    // narrow
+    w.window.set_default_size(360, 600);
+    settle(600);
+    shot(&w.window, "narrow");
+    w.window.close();
+    drop(w);
+    settle(300);
+    let _ = std::fs::remove_dir_all(home);
+    println!("gui: all passed");
+}

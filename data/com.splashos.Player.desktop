@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Media Player
+Comment=Watch films, listen to music and browse YouTube
+Exec=splash-player %U
+Icon=com.splashos.Player
+Terminal=false
+Categories=GTK;AudioVideo;Audio;Video;Player;
+Keywords=video;film;movie;music;song;player;youtube;media;mpv;
+StartupNotify=true
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/mpeg;video/x-msvideo;video/ogg;video/mp2t;video/x-flv;video/x-ms-wmv;video/3gpp;video/x-m4v;video/vnd.avi;video/x-ogm+ogg;audio/mpeg;audio/mp4;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/x-opus+ogg;audio/wav;audio/x-wav;audio/vnd.wave;audio/aac;audio/x-matroska;audio/webm;audio/x-ms-wma;audio/x-aiff;audio/mpegurl;audio/x-mpegurl;application/vnd.apple.mpegurl;application/ogg;x-scheme-handler/rtsp;

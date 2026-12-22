@@ -1,0 +1,14 @@
+.picture { background: black; color: white; }
+/* over a video, which can be bright: more tint than the glass has itself */
+.controls { padding: 6px 12px 8px 12px; border-radius: 24px; color: white; background-color: rgb(10 16 32 / 0.66); }
+.controls scale { padding-top: 6px; padding-bottom: 6px; }
+.controls button.play { min-width: 34px; min-height: 34px; -gtk-icon-size: 22px; }
+.picture headerbar { background: linear-gradient(to bottom, rgb(0 0 0 / 0.6), transparent); color: white; box-shadow: none; }
+
+.cover { border-radius: 12px; background-color: color-mix(in srgb, currentColor 8%, transparent); }
+.length { background: rgb(0 0 0 / 0.7); color: white; border-radius: 6px; padding: 1px 6px; margin: 6px; }
+.watched trough, .watched progress { min-height: 4px; border-radius: 0; }
+.watched trough { background: rgb(0 0 0 / 0.5); }
+.card-button { padding: 8px; border-radius: 18px; font-weight: inherit; }
+gridview.cards { padding: 12px; background: none; }
+gridview.cards > child { padding: 8px; border-radius: 18px; }

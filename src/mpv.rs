@@ -1,0 +1,402 @@
+//! libmpv: the few functions of its C API the player needs, and a safe
+//! handle around them. Everything goes over the main loop: mpv's own threads
+//! only wake it up.
+
+use glib::ffi::gpointer;
+use serde_json::{Map, Value};
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::rc::Rc;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union NodeValue {
+    string: *mut c_char,
+    flag: c_int,
+    int: i64,
+    double: f64,
+    list: *mut NodeList,
+}
+#[repr(C)]
+struct Node {
+    u: NodeValue,
+    format: c_int,
+}
+#[repr(C)]
+struct NodeList {
+    num: c_int,
+    values: *mut Node,
+    keys: *mut *mut c_char,
+}
+#[repr(C)]
+struct RawEvent {
+    id: c_int,
+    error: c_int,
+    userdata: u64,
+    data: *mut c_void,
+}
+#[repr(C)]
+struct EventProperty {
+    name: *const c_char,
+    format: c_int,
+    data: *mut c_void,
+}
+#[repr(C)]
+struct EventEndFile {
+    reason: c_int,
+    error: c_int,
+}
+#[repr(C)]
+struct EventHook {
+    name: *const c_char,
+    id: u64,
+}
+#[repr(C)]
+struct RenderParam {
+    kind: c_int,
+    data: *mut c_void,
+}
+#[repr(C)]
+struct GlInit {
+    get_proc_address: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    ctx: *mut c_void,
+}
+#[repr(C)]
+struct Fbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
+
+#[link(name = "mpv")]
+extern "C" {
+    fn mpv_create() -> *mut c_void;
+    fn mpv_initialize(h: *mut c_void) -> c_int;
+    fn mpv_terminate_destroy(h: *mut c_void);
+    fn mpv_error_string(e: c_int) -> *const c_char;
+    fn mpv_set_option_string(h: *mut c_void, name: *const c_char, value: *const c_char) -> c_int;
+    fn mpv_set_property_string(h: *mut c_void, name: *const c_char, value: *const c_char) -> c_int;
+    fn mpv_command_async(h: *mut c_void, reply: u64, args: *const *const c_char) -> c_int;
+    fn mpv_get_property(h: *mut c_void, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
+    fn mpv_observe_property(h: *mut c_void, reply: u64, name: *const c_char, format: c_int) -> c_int;
+    fn mpv_free_node_contents(n: *mut Node);
+    fn mpv_wait_event(h: *mut c_void, timeout: f64) -> *mut RawEvent;
+    fn mpv_set_wakeup_callback(h: *mut c_void, f: Option<extern "C" fn(*mut c_void)>, d: *mut c_void);
+    fn mpv_hook_add(h: *mut c_void, reply: u64, name: *const c_char, priority: c_int) -> c_int;
+    fn mpv_hook_continue(h: *mut c_void, id: u64) -> c_int;
+    fn mpv_render_context_create(r: *mut *mut c_void, h: *mut c_void, params: *mut RenderParam) -> c_int;
+    fn mpv_render_context_set_update_callback(r: *mut c_void, f: Option<extern "C" fn(*mut c_void)>, d: *mut c_void);
+    fn mpv_render_context_update(r: *mut c_void) -> u64;
+    fn mpv_render_context_render(r: *mut c_void, params: *mut RenderParam) -> c_int;
+    fn mpv_render_context_free(r: *mut c_void);
+}
+
+const NODE: c_int = 6;
+
+unsafe fn text(p: *const c_char) -> String {
+    if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+}
+
+unsafe fn value(n: &Node) -> Value {
+    let items = |l: *mut NodeList| -> &[Node] {
+        match l.as_ref() {
+            Some(l) if l.num > 0 => std::slice::from_raw_parts(l.values, l.num as usize),
+            _ => &[],
+        }
+    };
+    match n.format {
+        1 | 2 => text(n.u.string).into(),
+        3 => (n.u.flag != 0).into(),
+        4 => n.u.int.into(),
+        5 => n.u.double.into(),
+        7 => items(n.u.list).iter().map(|v| value(v)).collect::<Vec<_>>().into(),
+        8 => {
+            let mut map = Map::new();
+            for (i, v) in items(n.u.list).iter().enumerate() {
+                map.insert(text(*(*n.u.list).keys.add(i)), value(v));
+            }
+            map.into()
+        }
+        _ => Value::Null,
+    }
+}
+
+fn c(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).unwrap_or_default()
+}
+
+fn check(e: c_int) -> Result<(), String> {
+    if e >= 0 { Ok(()) } else { Err(unsafe { text(mpv_error_string(e)) }) }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// an observed property has this value now
+    Property(String, Value),
+    /// a file is about to be opened: `Mpv::go_on` lets mpv continue
+    Load(u64),
+    Loaded,
+    /// playing (again) after loading or seeking
+    Restart,
+    /// a file ended; with a message when it could not be played
+    End(Option<String>),
+}
+
+/// Wakes the main loop from any thread; many wakes are one.
+struct Waker(async_channel::Sender<()>);
+
+extern "C" fn wake(d: *mut c_void) {
+    let _ = unsafe { &*(d as *const Waker) }.0.try_send(());
+}
+
+fn on_wake(f: impl Fn() + 'static) -> Box<Waker> {
+    let (tx, rx) = async_channel::bounded(1);
+    glib::spawn_future_local(async move {
+        while rx.recv().await.is_ok() {
+            f();
+        }
+    });
+    Box::new(Waker(tx))
+}
+
+type Listener = Box<dyn Fn(Event)>;
+
+pub struct Mpv {
+    h: *mut c_void,
+    render: Cell<*mut c_void>,
+    waker: RefCell<Option<Box<Waker>>>,
+    draw_waker: RefCell<Option<Box<Waker>>>,
+    listener: RefCell<Option<Rc<Listener>>>,
+}
+
+impl Mpv {
+    pub fn new(options: &[(&str, &str)]) -> Result<Rc<Mpv>, String> {
+        unsafe {
+            // mpv refuses to start with a decimal comma; GTK sets the user's
+            libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
+            let h = mpv_create();
+            if h.is_null() {
+                return Err("mpv does not start".into());
+            }
+            for (k, v) in options {
+                // an mpv without Lua has no ytdl to switch off
+                let failed = check(mpv_set_option_string(h, c(k).as_ptr(), c(v).as_ptr())).err();
+                if let Some(e) = failed.filter(|_| *k != "ytdl") {
+                    eprintln!("splash-player: mpv option {k}={v}: {e}");
+                }
+            }
+            if let Err(e) = check(mpv_initialize(h)) {
+                mpv_terminate_destroy(h);
+                return Err(e);
+            }
+            mpv_hook_add(h, 0, c"on_load".as_ptr(), 50);
+            let m = Rc::new(Mpv { h, render: Cell::new(std::ptr::null_mut()), waker: RefCell::default(), draw_waker: RefCell::default(), listener: RefCell::default() });
+            let weak = Rc::downgrade(&m);
+            let waker = on_wake(move || {
+                if let Some(m) = weak.upgrade() {
+                    m.events();
+                }
+            });
+            mpv_set_wakeup_callback(h, Some(wake), &*waker as *const Waker as *mut c_void);
+            m.waker.replace(Some(waker));
+            Ok(m)
+        }
+    }
+
+    pub fn listen(&self, f: impl Fn(Event) + 'static) {
+        self.listener.replace(Some(Rc::new(Box::new(f))));
+    }
+
+    pub fn observe(&self, names: &[&str]) {
+        for n in names {
+            unsafe { mpv_observe_property(self.h, 0, c(n).as_ptr(), NODE) };
+        }
+    }
+
+    fn events(&self) {
+        loop {
+            let event = unsafe {
+                let e = &*mpv_wait_event(self.h, 0.0);
+                match e.id {
+                    0 => return,
+                    7 => {
+                        let end = &*(e.data as *const EventEndFile);
+                        // 4: an error
+                        Event::End((end.reason == 4).then(|| text(mpv_error_string(end.error))))
+                    }
+                    8 => Event::Loaded,
+                    21 => Event::Restart,
+                    22 => {
+                        let p = &*(e.data as *const EventProperty);
+                        Event::Property(text(p.name), if p.format == NODE { value(&*(p.data as *const Node)) } else { Value::Null })
+                    }
+                    25 => Event::Load((*(e.data as *const EventHook)).id),
+                    _ => continue,
+                }
+            };
+            let listener = self.listener.borrow().clone();
+            match (listener, event) {
+                (Some(l), e) => l(e),
+                (None, Event::Load(id)) => self.go_on(id),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn go_on(&self, id: u64) {
+        unsafe { mpv_hook_continue(self.h, id) };
+    }
+
+    pub fn command(&self, args: &[&str]) {
+        let args: Vec<CString> = args.iter().map(|a| c(a)).collect();
+        let mut p: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
+        p.push(std::ptr::null());
+        if let Err(e) = check(unsafe { mpv_command_async(self.h, 0, p.as_ptr()) }) {
+            eprintln!("splash-player: mpv {}: {e}", args[0].to_string_lossy());
+        }
+    }
+
+    pub fn set(&self, name: &str, value: &str) {
+        if let Err(e) = check(unsafe { mpv_set_property_string(self.h, c(name).as_ptr(), c(value).as_ptr()) }) {
+            eprintln!("splash-player: mpv {name}={value}: {e}");
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Value {
+        let mut n = Node { u: NodeValue { int: 0 }, format: 0 };
+        unsafe {
+            if mpv_get_property(self.h, c(name).as_ptr(), NODE, &mut n as *mut Node as *mut c_void) < 0 {
+                return Value::Null;
+            }
+            let v = value(&n);
+            mpv_free_node_contents(&mut n);
+            v
+        }
+    }
+
+    pub fn number(&self, name: &str) -> f64 {
+        self.get(name).as_f64().unwrap_or(0.0)
+    }
+
+    /// Starts drawing into the current OpenGL context; `redraw` is called
+    /// for each new picture. `wayland`: the wl_display, for decoding on the GPU.
+    pub fn start_drawing(&self, wayland: gpointer, redraw: impl Fn() + 'static) -> Result<(), String> {
+        let mut init = GlInit { get_proc_address: gl_function, ctx: std::ptr::null_mut() };
+        let mut params = vec![
+            RenderParam { kind: 1, data: c"opengl".as_ptr() as *mut c_void },
+            RenderParam { kind: 2, data: &mut init as *mut GlInit as *mut c_void },
+        ];
+        if !wayland.is_null() {
+            params.push(RenderParam { kind: 9, data: wayland });
+        }
+        params.push(RenderParam { kind: 0, data: std::ptr::null_mut() });
+        let mut r = std::ptr::null_mut();
+        check(unsafe { mpv_render_context_create(&mut r, self.h, params.as_mut_ptr()) })?;
+        let waker = on_wake(move || {
+            // 1: there is a new picture
+            if unsafe { mpv_render_context_update(r) } & 1 != 0 {
+                redraw();
+            }
+        });
+        unsafe { mpv_render_context_set_update_callback(r, Some(wake), &*waker as *const Waker as *mut c_void) };
+        self.render.set(r);
+        self.draw_waker.replace(Some(waker));
+        Ok(())
+    }
+
+    /// Draws the current picture into the bound framebuffer.
+    pub fn draw(&self, w: i32, h: i32) {
+        let r = self.render.get();
+        if r.is_null() {
+            return;
+        }
+        let mut fbo = Fbo { fbo: bound_framebuffer(), w, h, internal_format: 0 };
+        let (mut flip, mut block): (c_int, c_int) = (1, 0);
+        let mut params = [
+            RenderParam { kind: 3, data: &mut fbo as *mut Fbo as *mut c_void },
+            RenderParam { kind: 4, data: &mut flip as *mut c_int as *mut c_void },
+            RenderParam { kind: 12, data: &mut block as *mut c_int as *mut c_void },
+            RenderParam { kind: 0, data: std::ptr::null_mut() },
+        ];
+        unsafe { mpv_render_context_render(r, params.as_mut_ptr()) };
+    }
+
+    /// Before the OpenGL context goes, while it is current.
+    pub fn stop_drawing(&self) {
+        let r = self.render.replace(std::ptr::null_mut());
+        if !r.is_null() {
+            unsafe {
+                mpv_render_context_set_update_callback(r, None, std::ptr::null_mut());
+                // first the waker: a wake that is still queued must not
+                // reach the freed context
+                self.draw_waker.replace(None);
+                mpv_render_context_free(r);
+            }
+        }
+    }
+}
+
+impl Drop for Mpv {
+    fn drop(&mut self) {
+        self.stop_drawing();
+        unsafe {
+            mpv_set_wakeup_callback(self.h, None, std::ptr::null_mut());
+            mpv_terminate_destroy(self.h);
+        }
+    }
+}
+
+/// OpenGL functions come from EGL; from GLX where GTK uses that (some X11).
+extern "C" fn gl_function(_: *mut c_void, name: *const c_char) -> *mut c_void {
+    type Get = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type Current = unsafe extern "C" fn() -> *mut c_void;
+    unsafe fn find(lib: &CStr, name: &CStr) -> *mut c_void {
+        let l = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY);
+        if l.is_null() { l } else { libc::dlsym(l, name.as_ptr()) }
+    }
+    unsafe {
+        let current = find(c"libEGL.so.1", c"eglGetCurrentContext");
+        let egl = !current.is_null() && !std::mem::transmute::<*mut c_void, Current>(current)().is_null();
+        let get = if egl { find(c"libEGL.so.1", c"eglGetProcAddress") } else { find(c"libGLX.so.0", c"glXGetProcAddressARB") };
+        if get.is_null() { get } else { std::mem::transmute::<*mut c_void, Get>(get)(name) }
+    }
+}
+
+/// What draws, in the current OpenGL context: "llvmpipe (LLVM ...)".
+pub fn renderer() -> String {
+    let f = gl_function(std::ptr::null_mut(), c"glGetString".as_ptr());
+    if f.is_null() {
+        return String::new();
+    }
+    // 0x1F01: GL_RENDERER
+    unsafe { text(std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32) -> *const c_char>(f)(0x1F01)) }
+}
+
+fn bound_framebuffer() -> c_int {
+    let mut fbo = 0;
+    let f = gl_function(std::ptr::null_mut(), c"glGetIntegerv".as_ptr());
+    if !f.is_null() {
+        // 0x8CA6: GL_DRAW_FRAMEBUFFER_BINDING
+        unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32, *mut c_int)>(f)(0x8CA6, &mut fbo) };
+    }
+    fbo
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values() {
+        let m = Mpv::new(&[("vo", "null"), ("ao", "null"), ("idle", "yes")]).unwrap();
+        m.set("volume", "42");
+        assert_eq!(m.number("volume"), 42.0);
+        assert_eq!(m.get("pause"), Value::Bool(false));
+        assert_eq!(m.get("playlist"), Value::Array(vec![]));
+        assert!(m.get("track-list").is_array());
+        assert_eq!(m.get("no-such-thing"), Value::Null);
+        m.set("volume", "a\0b");
+        assert_eq!(m.number("volume"), 42.0);
+    }
+}
