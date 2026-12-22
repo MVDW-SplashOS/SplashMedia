@@ -4,10 +4,14 @@ Videos, music and pictures on SplashOS, written in Rust with GTK 4 and
 libadwaita. It plays with [mpv](https://mpv.io) (libmpv), as Celluloid does,
 so it plays what mpv plays; the window follows GNOME's design.
 
-- **Home**: what you viewed last, the last thing large, to go on with.
-- **Online**: search YouTube and watch, through yt-dlp. Nothing is sent before
-  you search. Sign in to Google in Settings, under Accounts, and your
-  recommendations, subscriptions and playlists are here.
+- **Home**: what you viewed last, the last thing large, to go on with. Symbols
+  say where something is from (this computer, YouTube) and what it is.
+  Right-click removes it from the history.
+- **Online**: search YouTube for videos, channels and playlists, by date, length
+  and order; more comes as you scroll. A channel has a page of its own: its
+  videos, Shorts, streams and playlists, and a search in it. Sign in to Google
+  in Settings, under Accounts, or on youtube.com in your default browser, and
+  your recommendations, subscriptions and playlists are here.
 - **Gallery**: the videos, music and pictures of your folders (an album is a
   folder), and your playlists.
 - **Playlists**: on this computer, with files and online videos together, or on
@@ -20,7 +24,7 @@ so it plays what mpv plays; the window follows GNOME's design.
   WebP, AVIF, HEIC.
 - **Player**: controls that go away by themselves, what comes next beside the
   picture, the cover for music, subtitles (also from a file you drop on it), audio tracks,
-  chapters, speed, repeat, shuffle, pictures of the film.
+  chapters (in the seek bar too), speed, repeat, shuffle, pictures of the film.
 - Goes on where you stopped, decodes on the graphics card, and is there for
   the media keys and the shell (MPRIS).
 
@@ -36,13 +40,19 @@ in on Google's own page, and Media reads youtube.com with that session,
 as a browser does. When YouTube changes its pages, `src/account.rs` has to
 follow. The session comes from SplashOS's accounts service
 (`com.splashos.Accounts`, in SplashSettings), which has only YouTube's cookies.
-Searching and playing do not use those.
+Without an account there, the cookies of youtube.com in your default browser
+do, read with yt-dlp's own code (`yt_dlp.cookies`); nothing of other sites is
+handed on. Searching, channels and playing do not use those: `src/youtube.rs`
+asks YouTube as somebody who is not signed in.
+
+Subtitles of online videos are the ones their makers wrote, and of the automatic
+ones what was said and the languages you read.
 
 When YouTube wants to see that you are "not a bot", yt-dlp gets the cookies of
 your default browser (`--cookies-from-browser`; Surf, Firefox, Chrome,
 Chromium, Brave, Edge, Vivaldi, Opera and some made from Firefox), until Media
 closes. What you play is then played as you. A switch in its settings turns
-that off.
+both uses of your browser off.
 
 Changing a playlist sends what the scripts of youtube.com send (create, delete,
 add, remove, move, rename); there is no promise from YouTube that this stays
@@ -82,7 +92,9 @@ as it is.
 | `src/viewer.rs`, `src/image.rs` | looking at pictures, reading them |
 | `src/library.rs` | the files in your folders, and their thumbnails |
 | `src/account.rs` | the YouTube account: recommendations, subscriptions, playlists |
-| `src/web.rs` | YouTube, through yt-dlp |
+| `src/youtube.rs` | what YouTube answers: searching, channels, playlists |
+| `src/channel.rs` | the page of a channel |
+| `src/web.rs` | yt-dlp: the streams, chapters and subtitles of a page |
 | `src/history.rs` | what you viewed, and where you stopped |
 | `src/prefs.rs` | the settings |
 | `src/mpris.rs` | media keys and the shell |
@@ -101,7 +113,7 @@ and a recent [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) as
 Needs GTK 4.12+, libadwaita 1.5+ and libmpv (mpv 0.37+). On SplashOS that
 libadwaita is [SplashAdwaita](https://github.com/MVDW-SplashOS/SplashAdwaita),
 which the glass of the controls comes from. It runs `ffmpeg` and
-`ffprobe` for thumbnails and tags, `yt-dlp` and `curl` for YouTube.
+`ffprobe` for thumbnails and tags, `yt-dlp`, `python3` and `curl` for YouTube.
 
 `packaging/` is the SplashBuilder recipe. `.github/workflows/package.yml`
 publishes the source tarball with the vendored crates as `v<version>`. For

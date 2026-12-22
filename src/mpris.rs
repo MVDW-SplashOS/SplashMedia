@@ -49,8 +49,9 @@ fn metadata(n: &Now) -> glib::Variant {
         if n.duration > 0.0 {
             m.insert("mpris:length", micro(n.duration).to_variant());
         }
-        if !n.artist.is_empty() {
-            m.insert("xesam:artist", vec![n.artist.clone()].to_variant());
+        let by = crate::player::by(n);
+        if !by.is_empty() {
+            m.insert("xesam:artist", vec![by.to_string()].to_variant());
         }
         if !n.album.is_empty() {
             m.insert("xesam:album", n.album.to_variant());

@@ -28,6 +28,9 @@ pub struct Now {
     pub title: String,
     pub artist: String,
     pub album: String,
+    /// of an online video: name and id
+    pub channel: String,
+    pub channel_id: String,
     pub picture: String,
     pub duration: f64,
     pub playing: bool,
@@ -71,7 +74,14 @@ pub struct Player {
     next: gtk::Button,
     volume_button: gtk::MenuButton,
     menus: Vec<gtk::MenuButton>,
-    chapters: gio::Menu,
+    pub chapters: gio::Menu,
+    pub chapters_button: gtk::MenuButton,
+    /// where the chapters start, and their names
+    names: RefCell<Vec<(f64, String)>>,
+    /// the chapters in the seek bar
+    marks: gtk::DrawingArea,
+    /// chapters and subtitles for this address, once it is open
+    extras: RefCell<Option<(String, web::Extras)>>,
     prefs: RefCell<Prefs>,
     ask: Ask,
     /// title and picture of online videos, by address
@@ -154,8 +164,13 @@ impl Player {
         seek.update_property(&[gtk::accessible::Property::Label("Position")]);
         let line = gtk::Box::builder().spacing(6).build();
         line.append(&elapsed);
-        line.append(&seek);
+        let marks = gtk::DrawingArea::builder().can_target(false).build();
+        let bar_with_marks = gtk::Overlay::builder().child(&seek).build();
+        bar_with_marks.add_overlay(&marks);
+        line.append(&bar_with_marks);
         line.append(&left);
+        let chapters_button = gtk::MenuButton::builder().icon_name("user-bookmarks-symbolic").tooltip_text("Chapters").css_classes(["circular", "flat", "small-button"]).direction(gtk::ArrowType::Up).valign(gtk::Align::Center).visible(false).build();
+        line.append(&chapters_button);
         let previous = round("media-skip-backward-symbolic", "Previous (Page Up)");
         let rewind = round("media-seek-backward-symbolic", "Back 10 Seconds (←)");
         let play = round("media-playback-start-symbolic", "Play (Space)");
@@ -179,13 +194,13 @@ impl Player {
         let tracks_button = menu_button("media-view-subtitles-symbolic", "Subtitles and Audio");
         tracks_button.set_menu_model(Some(&tracks));
         let chapters = gio::Menu::new();
+        chapters_button.set_menu_model(Some(&chapters));
         let more = gio::Menu::new();
         let speeds = gio::Menu::new();
         for s in SPEEDS {
             speeds.append(Some(&if *s == "1" { "Normal".to_string() } else { format!("{s}×") }), Some(&format!("player.speed::{s}")));
         }
         more.append_submenu(Some("_Speed"), &speeds);
-        more.append_submenu(Some("_Chapters"), &chapters);
         let repeat = gio::Menu::new();
         repeat.append(Some("_Repeat This"), Some("player.repeat"));
         repeat.append(Some("Repeat _Playlist"), Some("player.repeat-list"));
@@ -193,6 +208,9 @@ impl Player {
         more.append_section(None, &repeat);
         let keep = gio::Menu::new();
         keep.append(Some("_Add to Playlist…"), Some("win.add-playing"));
+        let channel = gio::MenuItem::new(Some("_Go to Channel"), Some("win.channel"));
+        channel.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+        keep.append_item(&channel);
         more.append_section(None, &keep);
         let picture = gio::Menu::new();
         picture.append(Some("Save the P_icture"), Some("player.screenshot"));
@@ -232,12 +250,12 @@ impl Player {
         let page = adw::OverlaySplitView::builder().content(&toasts).sidebar(&side).sidebar_position(gtk::PackType::End).show_sidebar(false).min_sidebar_width(240.0).max_sidebar_width(320.0).build();
         page.bind_property("show-sidebar", &list_button, "active").bidirectional().sync_create().build();
 
-        let menus = vec![volume_button.clone(), tracks_button, more_button];
+        let menus = vec![volume_button.clone(), tracks_button, more_button, chapters_button.clone()];
         let actions = gio::SimpleActionGroup::new();
         page.insert_action_group("player", Some(&actions));
         let p = Rc::new(Player {
             mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
-            chapters, prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
+            chapters, chapters_button, names: RefCell::default(), marks, extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
         });
         p.history.enabled.set(p.prefs.borrow().resume);
         p.make_actions();
@@ -393,7 +411,7 @@ impl Player {
         if n.uri.is_empty() || !n.video || n.duration <= 0.0 {
             return;
         }
-        self.history.put(Entry { uri: n.uri.clone(), title: n.title.clone(), position: self.position.get(), duration: n.duration, picture: n.picture.clone(), ..Default::default() });
+        self.history.put(Entry { uri: n.uri.clone(), title: n.title.clone(), position: self.position.get(), duration: n.duration, picture: n.picture.clone(), subtitle: n.channel.clone(), channel: n.channel_id.clone(), ..Default::default() });
     }
 
     // ---- mpv --------------------------------------------------------------
@@ -401,7 +419,10 @@ impl Player {
     fn event(self: &Rc<Self>, e: Event) {
         match e {
             Event::Load(id) => self.load(id),
-            Event::Loaded => self.busy.set_visible(false),
+            Event::Loaded => {
+                self.busy.set_visible(false);
+                self.add_extras();
+            }
             Event::Restart => {
                 self.busy.set_visible(false);
                 if let Some(f) = &*self.seeked.borrow() {
@@ -427,6 +448,7 @@ impl Player {
         let (title, picture) = self.known.borrow().get(&address).cloned().unwrap_or_else(|| (name(&address), String::new()));
         self.position.set(0.0);
         self.quiet.set(false);
+        self.extras.take();
         if let Some(at) = self.history.position(&address) {
             // a little before, to get into it again
             self.mpv.set("file-local-options/start", &format!("{:.1}", (at - 3.0).max(0.0)));
@@ -445,8 +467,9 @@ impl Player {
         self.mpv.set("file-local-options/force-media-title", &title);
         let me = Rc::downgrade(self);
         let quality = self.prefs.borrow().quality.clone();
+        let languages = self.languages();
         let page = address.clone();
-        let p = web::find(&self.ask, &page, &quality, move |r| {
+        let p = web::find(&self.ask, &page, &quality, languages, move |r| {
             let Some(p) = me.upgrade() else { return };
             p.looking.replace(None);
             match r {
@@ -457,7 +480,10 @@ impl Player {
                         let n = &mut *p.now.borrow_mut();
                         n.title = s.title.clone();
                         n.picture = s.picture;
+                        n.channel = s.channel;
+                        n.channel_id = s.channel_id;
                     }
+                    p.extras.replace(Some((address, s.extras)));
                     p.mpv.set("file-local-options/force-media-title", &s.title);
                     if !s.agent.is_empty() {
                         p.mpv.set("file-local-options/user-agent", &s.agent);
@@ -478,6 +504,36 @@ impl Player {
             p.mpv.go_on(id);
         });
         self.looking.replace(Some(p));
+    }
+
+    /// Subtitles somebody can read: Settings', then the system's.
+    fn languages(&self) -> Vec<String> {
+        let chosen = self.prefs.borrow().subtitle_language.clone();
+        let system = glib::language_names();
+        let system = system.iter().map(|l| l.split(['.', '@']).next().unwrap_or("").replace('_', "-")).filter(|l| l != "C" && l != "POSIX");
+        let mut all: Vec<String> = Vec::new();
+        for l in chosen.split(',').map(|l| l.trim().to_string()).chain(system).filter(|l| !l.is_empty()) {
+            if !all.contains(&l) {
+                all.push(l);
+            }
+        }
+        all
+    }
+
+    /// What the page says about the video that just opened.
+    fn add_extras(&self) {
+        let here = self.now.borrow().uri.clone();
+        let Some((_, e)) = self.extras.take().filter(|(a, _)| *a == here) else { return };
+        if !e.chapters.is_empty() {
+            self.mpv.set_chapters(&e.chapters);
+        }
+        // as mpv does with the ones in a file: on when Settings names the language
+        let base = |l: &str| l.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+        let wanted: Vec<String> = self.prefs.borrow().subtitle_language.split(',').map(|l| base(l.trim())).filter(|l| !l.is_empty()).collect();
+        let on = wanted.iter().find_map(|w| e.subtitles.iter().position(|s| base(&s.language) == *w));
+        for (i, s) in e.subtitles.iter().enumerate() {
+            self.mpv.command(&["sub-add", &s.source(), if on == Some(i) { "select" } else { "auto" }, &s.title, &s.language]);
+        }
     }
 
     fn stop_looking(&self) {
@@ -503,6 +559,7 @@ impl Player {
                 let d = v.as_f64().unwrap_or(0.0);
                 self.now.borrow_mut().duration = d;
                 self.seek.set_range(0.0, d.max(0.001));
+                self.marks.queue_draw();
                 self.show_time();
                 self.tell();
             }
@@ -543,6 +600,7 @@ impl Player {
             "playlist" => self.show_playlist(&v),
             "chapter-list" => {
                 self.chapters.remove_all();
+                let mut names = Vec::new();
                 for (i, c) in v.as_array().into_iter().flatten().enumerate() {
                     let t = text(&c["title"]);
                     let t = if t.is_empty() { format!("Chapter {}", i + 1) } else { t };
@@ -550,9 +608,17 @@ impl Player {
                     let item = gio::MenuItem::new(Some(&label), None);
                     item.set_action_and_target_value(Some("player.chapter"), Some(&(i as i64).to_string().to_variant()));
                     self.chapters.append_item(&item);
+                    names.push((c["time"].as_f64().unwrap_or(0.0), t));
                 }
+                self.chapters_button.set_visible(names.len() > 1);
+                self.names.replace(names);
+                self.marks.queue_draw();
+                self.show_title();
             }
-            "chapter" => self.state("chapter", &v.as_i64().unwrap_or(-1).to_string().to_variant()),
+            "chapter" => {
+                self.state("chapter", &v.as_i64().unwrap_or(-1).to_string().to_variant());
+                self.show_title();
+            }
             "volume" => {
                 self.volume.set_value(v.as_f64().unwrap_or(100.0));
                 self.show_volume();
@@ -584,19 +650,27 @@ impl Player {
 
     fn tell(&self) {
         let n = self.now.borrow().clone();
-        self.title.set_title(&n.title);
-        self.title.set_subtitle(&n.artist);
+        self.show_title();
         let (icon, tip) = if n.playing { ("media-playback-pause-symbolic", "Pause (Space)") } else { ("media-playback-start-symbolic", "Play (Space)") };
         self.play.set_icon_name(icon);
         self.play.set_tooltip_text(Some(tip));
         self.previous.set_sensitive(!n.first);
         self.next.set_sensitive(!n.last);
         self.music_title.set_label(&n.title);
-        self.music_artist.set_label(&[n.artist.as_str(), n.album.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
+        self.music_artist.set_label(&[by(&n), n.album.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
         let listeners = self.changed.borrow().clone();
         for f in listeners {
             f(&n);
         }
+    }
+
+    /// The title, whose it is, and the chapter.
+    fn show_title(&self) {
+        let at = self.actions.action_state("chapter").and_then(|s| s.str()?.parse::<usize>().ok());
+        let chapter = at.and_then(|i| self.names.borrow().get(i).map(|c| c.1.clone())).filter(|_| self.names.borrow().len() > 1).unwrap_or_default();
+        let n = self.now.borrow();
+        self.title.set_title(&n.title);
+        self.title.set_subtitle(&[by(&n), chapter.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
     }
 
     fn show_time(&self) {
@@ -785,6 +859,34 @@ impl Player {
             }
         });
 
+        let me = Rc::downgrade(self);
+        self.marks.set_draw_func(move |a, c, _, h| {
+            let Some(p) = me.upgrade() else { return };
+            let d = p.now.borrow().duration;
+            let (start, width) = Player::seek_line(&p.seek);
+            let rtl = a.direction() == gtk::TextDirection::Rtl;
+            for at in p.chapter_marks() {
+                let f = if rtl { 1.0 - at / d } else { at / d };
+                let (x, y) = (start + f * width, h as f64 / 2.0);
+                // dark around light: to be seen on both parts of the bar
+                c.set_source_rgba(0.0, 0.0, 0.0, 0.6);
+                c.rectangle(x - 2.0, y - 5.0, 4.0, 10.0);
+                let _ = c.fill();
+                c.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+                c.rectangle(x - 1.0, y - 4.0, 2.0, 8.0);
+                let _ = c.fill();
+            }
+        });
+        self.seek.set_has_tooltip(true);
+        let me = Rc::downgrade(self);
+        self.seek.connect_query_tooltip(move |s, x, _, keyboard, tip| {
+            let words = me.upgrade().filter(|_| !keyboard).and_then(|p| p.seek_words(x as f64));
+            tip.set_text(words.as_deref());
+            // it goes along with the pointer
+            tip.set_tip_area(&gdk::Rectangle::new(x, 0, 1, s.height()));
+            words.is_some()
+        });
+
         let motion = gtk::EventControllerMotion::new();
         let me = Rc::downgrade(self);
         motion.connect_motion(move |_, x, y| {
@@ -817,6 +919,32 @@ impl Player {
             glib::Propagation::Stop
         });
         self.area.add_controller(scroll);
+    }
+
+    /// Where the middle of the knob is at the start of the seek bar, and how
+    /// far it goes.
+    fn seek_line(seek: &gtk::Scale) -> (f64, f64) {
+        let (r, (from, to)) = (seek.range_rect(), seek.slider_range());
+        let knob = (to - from) as f64;
+        (r.x() as f64 + knob / 2.0, (r.width() as f64 - knob).max(1.0))
+    }
+
+    /// The times in the seek bar where another chapter starts.
+    pub fn chapter_marks(&self) -> Vec<f64> {
+        let d = self.now.borrow().duration;
+        self.names.borrow().iter().map(|c| c.0).filter(|at| *at > 0.0 && *at < d).collect()
+    }
+
+    /// The time below a place in the seek bar, and its chapter.
+    pub fn seek_words(&self, x: f64) -> Option<String> {
+        let d = self.now.borrow().duration;
+        let (start, width) = Player::seek_line(&self.seek);
+        let mut f = ((x - start) / width).clamp(0.0, 1.0);
+        if self.seek.direction() == gtk::TextDirection::Rtl {
+            f = 1.0 - f;
+        }
+        let chapter = self.names.borrow().iter().rev().find(|c| c.0 <= f * d).map(|c| c.1.clone()).filter(|_| self.names.borrow().len() > 1);
+        (d > 0.0).then(|| [Some(clock(f * d)), chapter].into_iter().flatten().collect::<Vec<_>>().join(" · "))
     }
 
     /// Shows the controls, and hides them in a while.
@@ -898,6 +1026,11 @@ impl Drop for Player {
             t.remove();
         }
     }
+}
+
+/// Who made it.
+pub fn by(n: &Now) -> &str {
+    if n.artist.is_empty() { &n.channel } else { &n.artist }
 }
 
 fn on(v: &Value) -> bool {

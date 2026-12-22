@@ -34,7 +34,7 @@
           "key": "browser-cookies",
           "type": "switch",
           "title": "Use Your Browser's Sign-In",
-          "subtitle": "When YouTube asks who you are, with the cookies of your default browser",
+          "subtitle": "For your recommendations and subscriptions, and when YouTube asks who you are. Not used when you are signed in under Accounts",
           "default": true
         }
       ]

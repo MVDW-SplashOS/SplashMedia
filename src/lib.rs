@@ -14,5 +14,7 @@ pub mod ui;
 pub mod video;
 pub mod viewer;
 pub mod web;
+pub mod youtube;
+pub mod channel;
 
 pub const APP_ID: &str = "com.splashos.Media";

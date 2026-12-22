@@ -7,6 +7,12 @@
 
 .cover { border-radius: 12px; background-color: color-mix(in srgb, currentColor 8%, transparent); }
 .length { background: rgb(0 0 0 / 0.7); color: white; border-radius: 6px; padding: 1px 6px; margin: 6px; }
+.signs { background: rgb(0 0 0 / 0.7); color: white; border-radius: 8px; padding: 4px 7px; margin: 6px; }
+.signs image { -gtk-icon-size: 14px; }
+.signs.large { margin: 18px; padding: 6px 10px; }
+.cover.round { border-radius: 999px; }
+.more-coming { padding: 8px; border-radius: 999px; }
+.controls .small-button > button { min-width: 20px; min-height: 20px; padding: 0 3px; -gtk-icon-size: 14px; }
 .watched trough, .watched progress { min-height: 4px; border-radius: 0; }
 .watched trough { background: rgb(0 0 0 / 0.5); }
 .card-button { padding: 8px; border-radius: 18px; font-weight: inherit; }

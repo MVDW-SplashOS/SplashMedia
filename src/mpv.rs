@@ -79,6 +79,7 @@ extern "C" {
     fn mpv_set_property_string(h: *mut c_void, name: *const c_char, value: *const c_char) -> c_int;
     fn mpv_command_async(h: *mut c_void, reply: u64, args: *const *const c_char) -> c_int;
     fn mpv_get_property(h: *mut c_void, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
+    fn mpv_set_property(h: *mut c_void, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
     fn mpv_observe_property(h: *mut c_void, reply: u64, name: *const c_char, format: c_int) -> c_int;
     fn mpv_free_node_contents(n: *mut Node);
     fn mpv_wait_event(h: *mut c_void, timeout: f64) -> *mut RawEvent;
@@ -272,6 +273,22 @@ impl Mpv {
             let v = value(&n);
             mpv_free_node_contents(&mut n);
             v
+        }
+    }
+
+    /// Gives what plays these chapters: where they start, and their names.
+    pub fn set_chapters(&self, chapters: &[(f64, String)]) {
+        let titles: Vec<CString> = chapters.iter().map(|(_, t)| c(t)).collect();
+        let mut keys = [c"time".as_ptr() as *mut c_char, c"title".as_ptr() as *mut c_char];
+        // 1: text, 5: a number, 7: a list, 8: a map
+        let mut fields: Vec<[Node; 2]> = chapters.iter().zip(&titles).map(|((at, _), t)| [Node { u: NodeValue { double: *at }, format: 5 }, Node { u: NodeValue { string: t.as_ptr() as *mut c_char }, format: 1 }]).collect();
+        let mut maps: Vec<NodeList> = fields.iter_mut().map(|f| NodeList { num: 2, values: f.as_mut_ptr(), keys: keys.as_mut_ptr() }).collect();
+        let mut nodes: Vec<Node> = maps.iter_mut().map(|m| Node { u: NodeValue { list: m }, format: 8 }).collect();
+        let mut list = NodeList { num: nodes.len() as c_int, values: nodes.as_mut_ptr(), keys: std::ptr::null_mut() };
+        let mut all = Node { u: NodeValue { list: &mut list }, format: 7 };
+        // mpv copies all of it
+        if let Err(e) = check(unsafe { mpv_set_property(self.h, c"chapter-list".as_ptr(), NODE, &mut all as *mut Node as *mut c_void) }) {
+            eprintln!("splash-media: mpv chapters: {e}");
         }
     }
 

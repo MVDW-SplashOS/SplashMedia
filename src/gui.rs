@@ -1,6 +1,7 @@
 //! The window: the media centre, the player and the picture viewer, one at a
 //! time.
 
+use crate::channel::Channel;
 use crate::history::History;
 use crate::home::{Card, Hands, Home, What};
 use crate::library::{self, Kind};
@@ -10,6 +11,7 @@ use crate::prefs::{self, Prefs};
 use crate::ui::{self, Settings};
 use crate::viewer::Viewer;
 use crate::web::{self, Ask};
+use crate::youtube::Who;
 use crate::{mpris, APP_ID};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -26,6 +28,7 @@ pub struct Window {
     /// the media centre, and albums and playlists over it
     pub nav: adw::NavigationView,
     pub collection: RefCell<Option<Rc<Collection>>>,
+    pub channels: RefCell<Vec<Rc<Channel>>>,
     toasts: adw::ToastOverlay,
     /// what plays while the media centre is shown
     pub mini: gtk::Revealer,
@@ -33,6 +36,8 @@ pub struct Window {
     settings: RefCell<Settings>,
     /// the user's own window size is not changed
     fitted: Cell<bool>,
+    /// before a video gave it its shape, and that shape
+    sizes: Cell<Option<[(i32, i32); 2]>>,
     /// something was loaded
     had: Cell<bool>,
     awake: Cell<u32>,
@@ -163,9 +168,10 @@ impl Window {
         narrow.add_setter(&below, "reveal", Some(&true.to_value()));
         narrow.add_setter(&home.header, "title-widget", Some(&adw::WindowTitle::new("Media", "").to_value()));
         narrow.add_setter(&player.page, "collapsed", Some(&true.to_value()));
+        narrow.add_setter(&home.filters.bar, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
         window.add_breakpoint(narrow);
 
-        let w = Rc::new(Window { window, pages, home, player, viewer, nav, collection: RefCell::default(), toasts, mini, mini_title, settings: RefCell::new(settings), fitted: Cell::new(false), had: Cell::new(false), awake: Cell::new(0), watch: RefCell::default() });
+        let w = Rc::new(Window { window, pages, home, player, viewer, nav, collection: RefCell::default(), channels: RefCell::default(), toasts, mini, mini_title, settings: RefCell::new(settings), fitted: Cell::new(false), sizes: Cell::new(None), had: Cell::new(false), awake: Cell::new(0), watch: RefCell::default() });
         slot.replace(Rc::downgrade(&w));
         w.actions(app);
         w.wire(app);
@@ -219,6 +225,7 @@ impl Window {
                 self.nav.push(&l.page);
                 self.collection.replace(Some(l));
             }
+            What::Channel(who) => self.open_channel(who),
             What::Picture => {
                 let Some(path) = c.uris.first().and_then(|u| gio::File::for_uri(u).path()) else { return };
                 // on with the others that are shown with it
@@ -229,6 +236,33 @@ impl Window {
                 }
             }
         }
+    }
+
+    pub fn open_channel(self: &Rc<Self>, who: &Who) {
+        if !self.at_home() {
+            self.show_home();
+        }
+        // the ones that were left
+        self.channels.borrow_mut().retain(|c| c.page.parent().is_some());
+        let c = Channel::open(self, who);
+        self.nav.push(&c.page);
+        self.channels.borrow_mut().push(c);
+    }
+
+    /// Takes it off Home, and says what it was.
+    pub fn forget(self: &Rc<Self>, c: &Card) {
+        let uri = c.remembered().map(|e| e.uri).or_else(|| c.uris.first().cloned()).unwrap_or_default();
+        let Some(gone) = self.player.history.forget(&uri) else { return };
+        self.home.refresh();
+        let toast = adw::Toast::builder().title(glib::markup_escape_text(&format!("Removed “{}” from the history ({})", c.title, c.says()))).button_label("_Undo").build();
+        let (me, gone) = (Rc::downgrade(self), RefCell::new(Some(gone)));
+        toast.connect_button_clicked(move |_| {
+            if let (Some(w), Some(e)) = (me.upgrade(), gone.take()) {
+                w.player.history.put_back(e);
+                w.home.refresh();
+            }
+        });
+        self.toasts.add_toast(toast);
     }
 
     fn card_menu(self: &Rc<Self>, c: &Card, over: &gtk::Widget, x: f64, y: f64) {
@@ -255,15 +289,18 @@ impl Window {
                 lists::add_to_playlist(w, c.entries());
             });
         }
+        if c.by.is_some() {
+            add("channel", "_Go to Channel", |w, c| {
+                if let Some(who) = &c.by {
+                    w.open_channel(who);
+                }
+            });
+        }
         let known = |c: &Card| c.remembered().map(|e| e.uri).or_else(|| c.uris.first().cloned()).unwrap_or_default();
         let uri = known(c);
         let h = &self.player.history;
         if h.unfinished().iter().chain(&h.seen()).any(|e| e.uri == uri) {
-            add("forget", "_Remove from History", |w, c| {
-                let uri = c.remembered().map(|e| e.uri).or_else(|| c.uris.first().cloned()).unwrap_or_default();
-                w.player.history.forget(&uri);
-                w.home.refresh();
-            });
+            add("forget", "_Remove from History", |w, c| w.forget(c));
         }
         over.insert_action_group("card", Some(&actions));
         let p = gtk::PopoverMenu::from_model(Some(&menu));
@@ -281,7 +318,7 @@ impl Window {
     /// Shows pictures, starting with number `at`.
     pub fn view(&self, files: Vec<PathBuf>, at: usize) {
         let Some(path) = files.get(at) else { return };
-        let card = Card { what: What::Picture, title: library::title(path), subtitle: String::new(), source: crate::home::Source::File(path.clone()), uris: vec![gio::File::for_path(path).uri().into()], progress: 0.0, length: String::new(), square: false };
+        let card = Card { what: What::Picture, title: library::title(path), subtitle: String::new(), source: crate::home::Source::File(path.clone()), uris: vec![gio::File::for_path(path).uri().into()], ..Default::default() };
         if let Some(e) = card.remembered() {
             self.player.history.put(e);
         }
@@ -339,6 +376,13 @@ impl Window {
         self.viewer.leave();
         self.player.remember();
         self.pages.set_visible_child_name("home");
+        // the shape was for the video; one the user gave it stays
+        if let Some([before, video]) = self.sizes.take().filter(|_| !self.window.is_maximized()) {
+            self.fitted.set(false);
+            if self.window.default_size() == video {
+                self.window.set_default_size(before.0, before.1);
+            }
+        }
         self.show_mini();
         self.home.refresh();
     }
@@ -392,6 +436,12 @@ impl Window {
                 w.player.mpv.command(&["sub-add", &f.to_string_lossy(), "select"]);
             }
         }));
+        add("channel", &[], |w| {
+            let n = w.player.now.borrow().clone();
+            if !n.channel_id.is_empty() {
+                w.open_channel(&Who { id: n.channel_id, name: n.channel, ..Default::default() });
+            }
+        });
         add("address", &["<Ctrl>l"], Window::ask_address);
         add("player", &[], |w| w.show_player());
         add("fullscreen", &["F11"], |w| {
@@ -444,6 +494,9 @@ impl Window {
             let Some(w) = me.upgrade() else { return };
             w.window.set_title(Some(if n.title.is_empty() { "Media" } else { &n.title }));
             w.mini_title.set_label(&n.title);
+            if let Some(a) = w.window.lookup_action("channel").and_downcast::<gio::SimpleAction>() {
+                a.set_enabled(!n.channel_id.is_empty());
+            }
             // stopped: nothing to look at any longer
             let had = w.had.replace(!n.uri.is_empty());
             if had && n.uri.is_empty() && w.pages.visible_child_name().as_deref() == Some("player") {
@@ -474,7 +527,9 @@ impl Window {
             // its own size, but not smaller than the window was, nor larger than the screen
             let now = (w.window.width() as f64 / vw).min(w.window.height() as f64 / vh);
             let k = now.max(1.0).min(mw / vw).min(mh / vh);
-            w.window.set_default_size((vw * k) as i32, (vh * k) as i32);
+            let shape = ((vw * k) as i32, (vh * k) as i32);
+            w.sizes.set(Some([w.window.default_size(), shape]));
+            w.window.set_default_size(shape.0, shape.1);
         })));
 
         let keys = gtk::EventControllerKey::new();

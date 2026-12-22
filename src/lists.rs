@@ -156,7 +156,13 @@ impl Collection {
                 Err(e) => self.fail(&e),
             },
             What::List(Place::YouTube(id)) => {
-                away(&w, move || account::playlist(&id), move |_, r| {
+                away(&w, move || {
+                    if !account::signed_in() {
+                        return crate::youtube::playlist(&id);
+                    }
+                    // somebody else's, perhaps
+                    account::playlist(&id).or_else(|e| crate::youtube::playlist(&id).map_err(|_| e))
+                }, move |_, r| {
                     let Some(c) = me.upgrade() else { return };
                     match r {
                         Ok(l) => {
@@ -412,7 +418,7 @@ impl Collection {
         match place {
             What::List(Place::File(p)) => match w.home.store.rename(&p, title) {
                 Ok(to) => {
-                    w.player.history.forget(&gio::File::for_path(&p).uri());
+                    let _ = w.player.history.forget(&gio::File::for_path(&p).uri());
                     let to = What::List(Place::File(to));
                     self.card.borrow_mut().what = to.clone();
                     self.place.replace(to);

@@ -12,13 +12,14 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub type Reply = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
 /// Runs yt-dlp with these arguments. The tests bring their own.
 pub type Ask = Rc<dyn Fn(&[&str], Reply) -> Option<gio::Subprocess>>;
 
 /// SplashOS Downloads keeps a newer copy here when the user updates it.
-fn program() -> std::path::PathBuf {
+pub fn program() -> std::path::PathBuf {
     let own = glib::user_data_dir().join("splash-downloads/yt-dlp");
     if own.is_file() { own } else { "yt-dlp".into() }
 }
@@ -69,18 +70,24 @@ fn explain(stderr: &str) -> String {
     if line.is_empty() { "The video could not be opened.".into() } else { line.to_string() }
 }
 
-/// The user lets it (Settings), and YouTube asked for it.
-struct Cookies {
-    allowed: Cell<bool>,
-    needed: Cell<bool>,
-}
-
-thread_local! {
-    static COOKIES: Cookies = const { Cookies { allowed: Cell::new(true), needed: Cell::new(false) } };
-}
+/// The user lets it (Settings).
+static ALLOWED: AtomicBool = AtomicBool::new(true);
+/// YouTube asked for it.
+static NEEDED: AtomicBool = AtomicBool::new(false);
 
 pub fn allow_cookies(yes: bool) {
-    COOKIES.with(|c| c.allowed.set(yes));
+    ALLOWED.store(yes, Relaxed);
+}
+
+pub fn may_use_cookies() -> bool {
+    ALLOWED.load(Relaxed)
+}
+
+/// The default browser: its name, and what it is for yt-dlp. (Looked up each
+/// time: the user may choose another one.)
+pub fn default_browser() -> Option<(String, Option<String>)> {
+    let app = gio::AppInfo::default_for_uri_scheme("https")?;
+    Some((app.name().into(), app.id().and_then(|id| browser(&id, &glib::home_dir(), &glib::user_data_dir()))))
 }
 
 /// What to call a browser for yt-dlp, by the name of its desktop file.
@@ -128,11 +135,8 @@ fn ask_site(ask: &Ask, args: Vec<String>, youtube: bool, done: impl FnOnce(Resul
         all.extend(args.iter().map(String::as_str));
         ask(&all, reply)
     };
-    // (looked up each time: the user may choose another one)
-    let app = if youtube && COOKIES.with(|c| c.allowed.get()) { gio::AppInfo::default_for_uri_scheme("https") } else { None };
-    let name = app.as_ref().map(|a| a.name().to_string());
-    let from = app.and_then(|a| browser(&a.id()?, &glib::home_dir(), &glib::user_data_dir()));
-    if let Some(b) = from.as_deref().filter(|_| COOKIES.with(|c| c.needed.get())) {
+    let (name, from) = default_browser().filter(|_| youtube && may_use_cookies()).map_or((None, None), |(n, b)| (Some(n), b));
+    if let Some(b) = from.as_deref().filter(|_| NEEDED.load(Relaxed)) {
         let p = run(ask, &args, Some(b), Box::new(move |r| done(r.map_err(|e| sign_in(e, name.as_deref(), true)))));
         job.0 .0.replace(p);
         return job;
@@ -147,7 +151,7 @@ fn ask_site(ask: &Ask, args: Vec<String>, youtube: bool, done: impl FnOnce(Resul
         let Some(b) = from else { return done(Err(sign_in(e, name.as_deref(), false))) };
         let p = run(&a, &args, Some(&b), Box::new(move |r| {
             if r.is_ok() {
-                COOKIES.with(|c| c.needed.set(true));
+                NEEDED.store(true, Relaxed);
             }
             done(r.map_err(|e| sign_in(e, name.as_deref(), true)))
         }));
@@ -178,6 +182,11 @@ pub struct Video {
     pub url: String,
     pub title: String,
     pub channel: String,
+    pub channel_id: String,
+    /// address of the channel's picture
+    pub avatar: String,
+    /// "2.5M views · 1 year ago"
+    pub about: String,
     pub duration: f64,
     pub picture: String,
 }
@@ -192,7 +201,7 @@ fn list(json: &[u8]) -> Vec<Video> {
         let width = |p: &Value| p["width"].as_i64().unwrap_or(0);
         let picture = pictures.iter().filter(|p| width(p) >= 320).min_by_key(|p| width(p)).or(pictures.iter().max_by_key(|p| width(p)));
         (url.starts_with("https://") && url.contains("/watch")).then(|| Video {
-            url, title: s(&e["title"]), channel: s(if e["channel"].is_string() { &e["channel"] } else { &e["uploader"] }), duration: e["duration"].as_f64().unwrap_or(0.0), picture: picture.map(|p| s(&p["url"])).unwrap_or_default(),
+            url, title: s(&e["title"]), channel: s(if e["channel"].is_string() { &e["channel"] } else { &e["uploader"] }), duration: e["duration"].as_f64().unwrap_or(0.0), picture: picture.map(|p| s(&p["url"])).unwrap_or_default(), channel_id: s(&e["channel_id"]), ..Default::default()
         })
     }).collect()
 }
@@ -223,6 +232,53 @@ pub struct Streams {
     pub picture: String,
     pub agent: String,
     pub referrer: String,
+    pub channel: String,
+    pub channel_id: String,
+    pub extras: Extras,
+}
+
+/// What a video has besides picture and sound.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Extras {
+    pub chapters: Vec<(f64, String)>,
+    pub subtitles: Vec<Subtitle>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Subtitle {
+    pub language: String,
+    pub title: String,
+    pub url: String,
+    pub automatic: bool,
+}
+
+impl Subtitle {
+    /// For mpv's sub-add: only fetched when somebody chooses it.
+    pub fn source(&self) -> String {
+        format!("edl://!no_clip;!delay_open,media_type=sub,codec=webvtt;%{}%{}", self.url.len(), self.url)
+    }
+}
+
+/// `languages`: of the user, the best first.
+fn extras(v: &Value, languages: &[String]) -> Extras {
+    let chapters = v["chapters"].as_array().into_iter().flatten().filter_map(|c| Some((c["start_time"].as_f64()?, c["title"].as_str().unwrap_or("").to_string()))).collect();
+    let vtt = |(lang, all): (&String, &Value), automatic| {
+        let s = all.as_array()?.iter().find(|s| s["ext"] == "vtt" && s["url"].as_str().is_some_and(|u| u.starts_with("https://") || u.starts_with("http://")))?;
+        let name = s["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(lang).to_string();
+        Some(Subtitle { language: lang.trim_end_matches("-orig").into(), title: if automatic { format!("{name}, automatic") } else { name }, url: s["url"].as_str()?.into(), automatic })
+    };
+    let mut subtitles: Vec<Subtitle> = v["subtitles"].as_object().into_iter().flatten().filter_map(|s| vtt(s, false)).collect();
+    // what was said, and the user's languages: YouTube translates into 150
+    let base = |l: &str| l.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    let auto = v["automatic_captions"].as_object();
+    let original = auto.into_iter().flatten().find(|(l, _)| l.ends_with("-orig")).map(|(l, _)| l.clone()).or_else(|| v["language"].as_str().map(String::from));
+    for lang in original.iter().chain(languages) {
+        let found = auto.into_iter().flatten().find(|(l, _)| *l == lang).or_else(|| auto.into_iter().flatten().find(|(l, _)| base(l) == base(lang)));
+        if let Some(s) = found.and_then(|f| vtt(f, true)).filter(|s| subtitles.iter().all(|o| base(&o.language) != base(&s.language))) {
+            subtitles.push(s);
+        }
+    }
+    Extras { chapters, subtitles }
 }
 
 /// mpv's way to play a picture stream and a sound stream together.
@@ -233,7 +289,7 @@ fn edl(urls: &[String]) -> String {
     }
 }
 
-fn streams(json: &[u8]) -> Result<Streams, String> {
+fn streams(json: &[u8], languages: &[String]) -> Result<Streams, String> {
     let v: Value = serde_json::from_slice(json).map_err(|_| "The video could not be opened.".to_string())?;
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
     let formats = v["requested_formats"].as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
@@ -243,10 +299,10 @@ fn streams(json: &[u8]) -> Result<Streams, String> {
         return Err("There is no video on this page.".into());
     }
     let h = &formats[0]["http_headers"];
-    Ok(Streams { source: edl(&urls), title: s(&v["title"]), picture: s(&v["thumbnail"]), agent: s(&h["User-Agent"]), referrer: s(&h["Referer"]) })
+    Ok(Streams { source: edl(&urls), title: s(&v["title"]), picture: s(&v["thumbnail"]), agent: s(&h["User-Agent"]), referrer: s(&h["Referer"]), channel: s(if v["channel"].is_string() { &v["channel"] } else { &v["uploader"] }), channel_id: s(&v["channel_id"]), extras: extras(&v, languages) })
 }
 
-pub fn find(ask: &Ask, url: &str, quality: &str, done: impl FnOnce(Result<Streams, String>) + 'static) -> Job {
+pub fn find(ask: &Ask, url: &str, quality: &str, languages: Vec<String>, done: impl FnOnce(Result<Streams, String>) + 'static) -> Job {
     let format = match quality.parse::<u32>() {
         Ok(h) => format!("bv*[height<=?{h}]+ba/b[height<=?{h}]/bv*+ba/b"),
         Err(_) => "bv*+ba/b".into(),
@@ -254,7 +310,7 @@ pub fn find(ask: &Ask, url: &str, quality: &str, done: impl FnOnce(Result<Stream
     // (nobody else gets to see that there is a browser with cookies)
     let host = url.split_once("://").map_or("", |(_, r)| r.split(['/', '?', '#', ':']).next().unwrap_or(""));
     let youtube = ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|y| host == *y || host.strip_suffix(y).is_some_and(|h| h.ends_with('.')));
-    ask_site(ask, ["--no-playlist", "--dump-single-json", "--format", &format, "--", url].map(String::from).into(), youtube, move |r| done(r.and_then(|j| streams(&j))))
+    ask_site(ask, ["--no-playlist", "--dump-single-json", "--format", &format, "--", url].map(String::from).into(), youtube, move |r| done(r.and_then(|j| streams(&j, &languages))))
 }
 
 #[cfg(test)]
@@ -274,14 +330,26 @@ mod tests {
     #[test]
     fn answers() {
         let v = list(br#"{"entries":[{"url":"https://www.youtube.com/watch?v=1","title":"One","channel":"C","duration":61,"thumbnails":[{"url":"https://i/s","width":120},{"url":"https://i/m","width":360},{"url":"https://i/l","width":720}]},{"url":"https://www.youtube.com/channel/2","title":"A channel"},{"url":"file:///watch"}]}"#);
-        assert_eq!(v, [Video { url: "https://www.youtube.com/watch?v=1".into(), title: "One".into(), channel: "C".into(), duration: 61.0, picture: "https://i/m".into() }]);
+        assert_eq!(v, [Video { url: "https://www.youtube.com/watch?v=1".into(), title: "One".into(), channel: "C".into(), duration: 61.0, picture: "https://i/m".into(), ..Default::default() }]);
         assert!(list(b"nonsense").is_empty());
 
-        let s = streams(br#"{"title":"T","thumbnail":"https://t","requested_formats":[{"url":"https://v","http_headers":{"User-Agent":"UA"}},{"url":"https://a/b"}]}"#).unwrap();
+        let s = streams(br#"{"title":"T","thumbnail":"https://t","requested_formats":[{"url":"https://v","http_headers":{"User-Agent":"UA"}},{"url":"https://a/b"}]}"#, &[]).unwrap();
         assert_eq!((s.source.as_str(), s.agent.as_str()), ("edl://!new_stream;!no_clip;!no_chapters;%9%https://v;!new_stream;!no_clip;!no_chapters;%11%https://a/b;", "UA"));
-        assert_eq!(streams(br#"{"title":"T","url":"https://one"}"#).unwrap().source, "https://one");
-        assert!(streams(br#"{"url":"file:///etc/passwd"}"#).is_err());
-        assert!(streams(b"{}").is_err());
+        assert_eq!(streams(br#"{"title":"T","url":"https://one"}"#, &[]).unwrap().source, "https://one");
+        assert!(streams(br#"{"url":"file:///etc/passwd"}"#, &[]).is_err());
+        assert!(streams(b"{}", &[]).is_err());
+    }
+
+    #[test]
+    fn chapters_and_subtitles() {
+        let v: Value = serde_json::from_str(r#"{"chapters":[{"start_time":0,"title":"Intro"},{"start_time":15.5,"title":"B"}],"language":"en",
+            "subtitles":{"de":[{"ext":"json3","url":"https://j"},{"ext":"vtt","url":"https://de","name":"German"}],"live_chat":[{"ext":"json","url":"https://l"}]},
+            "automatic_captions":{"af":[{"ext":"vtt","url":"https://af"}],"de":[{"ext":"vtt","url":"https://dea"}],"en":[{"ext":"vtt","url":"https://en"}],"en-orig":[{"ext":"vtt","url":"https://eno","name":"English (Original)"}],"nl":[{"ext":"vtt","url":"https://nl","name":"Dutch"}]}}"#).unwrap();
+        let e = extras(&v, &["nl".into(), "de".into()]);
+        assert_eq!(e.chapters, [(0.0, "Intro".to_string()), (15.5, "B".to_string())]);
+        assert_eq!(e.subtitles.iter().map(|s| (s.language.as_str(), s.title.as_str())).collect::<Vec<_>>(), [("de", "German"), ("en", "English (Original), automatic"), ("nl", "Dutch, automatic")]);
+        assert_eq!(e.subtitles[0].source(), "edl://!no_clip;!delay_open,media_type=sub,codec=webvtt;%10%https://de");
+        assert_eq!(extras(&Value::Null, &[]), Extras::default());
     }
 
     #[test]

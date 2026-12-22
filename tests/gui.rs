@@ -38,10 +38,30 @@ fn says(w: &gtk::Widget, text: &str) -> bool {
     false
 }
 
+fn album_says(m: &splash_media::home::Home) -> String {
+    m.cards(&m.music, 1)[0].says()
+}
+
+/// Presses the button with this label.
+fn click(w: &gtk::Widget, text: &str) -> bool {
+    let mut c = w.first_child();
+    while let Some(x) = c {
+        if let Some(b) = x.downcast_ref::<gtk::Button>().filter(|b| b.label().is_some_and(|l| l.replace('_', "") == text) || says(&x, text)) {
+            b.emit_clicked();
+            return true;
+        }
+        if click(&x, text) {
+            return true;
+        }
+        c = x.next_sibling();
+    }
+    false
+}
+
 fn shot(w: &impl IsA<gtk::Widget>, name: &str) {
     if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
         settle(400);
-        assert!(ui::screenshot(w, &Path::new(&dir).join(format!("{name}.png"))));
+        until("a picture of the window", || ui::screenshot(w, &Path::new(&dir).join(format!("{name}.png"))));
     }
 }
 
@@ -94,11 +114,28 @@ for a; do
   esac
   last=$a
 done
+listed() { echo '{"playlistVideoRenderer":{"videoId":"abcdefghi_'$1'","setVideoId":"S'$1'","title":{"simpleText":"Video '$1'"},"shortBylineText":{"simpleText":"Somebody"},"lengthText":{"simpleText":"1:0'$1'"}}}'; }
+found() { echo '{"videoRenderer":{"videoId":"abcdef'$1'","title":{"simpleText":"Found '$1'"},"ownerText":{"runs":[{"text":"Chan","navigationEndpoint":{"browseEndpoint":{"browseId":"UCchan"}}}]},"lengthText":{"simpleText":"2:0'${1#????}'"},"shortViewCountText":{"simpleText":"2.5M views"},"publishedTimeText":{"simpleText":"1 year ago"},"channelThumbnailSupportedRenderers":{"thumbnails":[{"url":"https://yt3.test/a.jpg"}]}}}'; }
+more() { echo '{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"'$1'"}}}}'; }
+many() { for i in $(seq $1 $2); do printf '%s,' "$(found $i)"; done; }
+# without an account
+case "$jar$last" in https://www.youtube.com/youtubei/v1/*)
+  b=$(cat); echo "public $b" >> "$HOME/calls"
+  case $b in
+    *--exec*) exit 22 ;;
+    *'"continuation":"P2"'*) echo '{"onResponseReceivedCommands":[{"continuationItems":['"$(many 10025 10048) $(more P3)"']}]}' ;;
+    *'"continuation":"P3"'*) echo '{"onResponseReceivedCommands":[{"continuationItems":['"$(found 10049)"']}]}' ;;
+    *EgIQAg*) echo '{"contents":[{"channelRenderer":{"channelId":"UCchan","title":{"simpleText":"Chan"},"videoCountText":{"simpleText":"1.2M subscribers"}}}]}' ;;
+    *UCchan*) echo '{"metadata":{"channelMetadataRenderer":{"title":"The Channel"}},"header":{"metadataRows":[{"text":{"content":"1.2M subscribers"}}]},"contents":[{"tabRenderer":{"title":"Videos","selected":true,"content":['"$(found 10001)"']}},{"tabRenderer":{"title":"Playlists"}}'"$(case $b in *'"query":"in it"'*) echo ",$(found 10007)" ;; esac)"']}' ;;
+    *VLPLpublic*) echo '{"header":{"pageTitle":"Public"},"contents":{"playlistVideoListRenderer":['"$(listed 1)"']}}' ;;
+    *'"query"'*) echo '{"contents":['"$(many 10001 10024) $(more P2)"']}' ;;
+  esac
+  exit 0 ;;
+esac
 grep -q SAPISID "$jar" || exit 22
 cp "$jar" "$new"; echo "# renewed" >> "$new"
 page() { echo '<script>ytcfg.set({"SESSION_INDEX":"0","INNERTUBE_CLIENT_VERSION":"2.1"});var ytInitialData = '"$1"';</script>'; }
 video() { echo '{"lockupViewModel":{"contentId":"abcdefghijk","metadata":{"lockupMetadataViewModel":{"title":{"content":"'"$1"'"}}}}}'; }
-listed() { echo '{"playlistVideoRenderer":{"videoId":"abcdefghi_'$1'","setVideoId":"S'$1'","title":{"simpleText":"Video '$1'"},"shortBylineText":{"simpleText":"Somebody"},"lengthText":{"simpleText":"1:0'$1'"}}}'; }
 case $last in
   https://www.youtube.com/) page '{"contents":['"$(video "For You")"']}' ;;
   */feed/subscriptions) page '{"contents":['"$(video "From a Friend")"']}' ;;
@@ -172,6 +209,8 @@ fn main() {
 
     // a yt-dlp that knows one video
     let port = serve(&film);
+    std::fs::write(home.join("s.vtt"), "WEBVTT\n\n00:00:00.000 --> 00:01:30.000\nFrom the page\n").unwrap();
+    let subtitles = serve(&home.join("s.vtt"));
     let asked: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
     let a = asked.clone();
     let ask: web::Ask = Rc::new(move |args, reply| {
@@ -185,7 +224,7 @@ fn main() {
         let answer = if last.starts_with("ytsearch24:") {
             Ok(r#"{"entries":[{"url":"https://www.youtube.com/watch?v=1","title":"Online & Video","channel":"Somebody","duration":90},{"url":"https://www.youtube.com/watch?v=2","title":"Gone","channel":"Nobody","duration":61}]}"#.to_string())
         } else if last.ends_with("v=1") || last.ends_with("v=3") {
-            Ok(format!(r#"{{"title":"Online & Video","url":"http://127.0.0.1:{port}/x.mkv"}}"#))
+            Ok(format!(r#"{{"title":"Online & Video","url":"http://127.0.0.1:{port}/x.mkv","channel":"Somebody","channel_id":"UCchan","chapters":[{{"start_time":0,"title":"One"}},{{"start_time":20,"title":"Two"}},{{"start_time":60,"title":"Three"}}],"subtitles":{{"de":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt","name":"German"}}]}},"automatic_captions":{{"en-orig":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt","name":"English"}}],"af":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt"}}]}}}}"#))
         } else {
             Err("Video unavailable".to_string())
         };
@@ -264,6 +303,7 @@ fn main() {
     assert_eq!(seen(Kind::Picture), 1);
 
     // a video from a card
+    let before = (w.window.width(), w.window.height());
     let card = m.cards(&m.videos, 9).into_iter().find(|c| c.title == "film one").unwrap();
     w.play(&card);
     until("the video plays", || p.position.get() > 0.5 && p.now.borrow().video);
@@ -306,7 +346,8 @@ fn main() {
     p.actions.activate_action("speed", Some(&"1".to_variant()));
     p.actions.activate_action("chapter", Some(&"1".to_variant()));
     until("the chapter", || p.position.get() >= 30.0 && state("chapter") == "1");
-    assert!(p.mpv.number("sub-pos") < 95.0, "above the controls");
+    p.poke();
+    until("above the controls", || p.mpv.number("sub-pos") < 95.0);
     shot(&w.window, "player");
 
     // keys
@@ -335,6 +376,19 @@ fn main() {
     until("continue watching", || says(m.start.upcast_ref(), "Continue Watching") && says(m.start.upcast_ref(), "Recently Viewed"));
     settle(700);
     shot(&w.window, "continue");
+    // the window has its own shape again
+    until("the shape of before", || (w.window.width(), w.window.height()) == before);
+    // what it is, and off the page and on again
+    assert_eq!((card.says(), album_says(&m)), ("Video · This Computer".to_string(), "Album · This Computer".to_string()));
+    let gone = m.cards(&m.images, 9).into_iter().find(|c| c.title == "a 1").unwrap();
+    assert_eq!(gone.says(), "Picture · This Computer");
+    w.forget(&gone);
+    assert_eq!(seen(Kind::Picture), 0);
+    let toast = |t: &str| says(w.window.upcast_ref(), t);
+    until("the toast", || toast("Removed “a 1” from the history (Picture · This Computer)"));
+    shot(&w.window, "removed");
+    click(w.window.upcast_ref(), "Undo");
+    until("it is back", || seen(Kind::Picture) == 1);
 
     // subtitles from a file go to the video, music makes a playlist
     p.open_files(&[gio::File::for_path(home.join("s.srt"))]);
@@ -478,15 +532,88 @@ fn main() {
     shot(&w.window, "youtube");
     let found = m.cards(&m.found, 9);
     assert!(m.feed_buttons.iter().all(|b| !b.is_active()));
+    // YouTube itself answers: with more when the end is in sight
+    m.look_for("cats");
+    until("the first part", || m.found.n_items() == 24);
+    let c = m.cards(&m.found, 1).remove(0);
+    assert_eq!((c.about.as_str(), c.by.as_ref().map(|b| b.id.as_str()), c.says().as_str()), ("2.5M views · 1 year ago", Some("UCchan"), "Video · YouTube"));
+    shot(&w.window, "results");
+    fn scroller(w: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(s) = x.downcast_ref::<gtk::ScrolledWindow>().cloned().or_else(|| scroller(&x)) {
+                return Some(s);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+    let list = scroller(&m.web_pages.visible_child().unwrap()).unwrap().vadjustment();
+    for n in [48, 49] {
+        until("the next part", || {
+            list.set_value(list.upper());
+            m.found.n_items() == n
+        });
+    }
+    settle(300);
+    shot(&w.window, "more-results");
+    m.filters.kinds[2].set_active(true);
+    until("channels only", || titles(&m.found) == ["Chan"]);
+    settle(300);
+    shot(&w.window, "channels");
+    m.filters.kinds[1].set_active(true);
+    m.filters.rows[0].set_selected(2);
+    m.filters.rows[2].set_selected(2);
+    until("the filters", || calls("public|\"params\":\"CAMSBAgDEAE=\""));
+    until("filtered", || m.found.n_items() == 24);
+    // a channel
+    w.open_card(&splash_media::home::Card::channel(c.by.as_ref().unwrap()));
+    let ch = w.channels.borrow().last().unwrap().clone();
+    let shown = || m.cards(&ch.items.store, 9).iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+    until("its videos", || shown() == ["Found 10001"] && ch.about.label() == "1.2M subscribers" && ch.page.title() == "The Channel");
+    assert!(ch.tabs[0].is_visible() && !ch.tabs[1].is_visible() && ch.tabs[3].is_visible());
+    settle(500);
+    shot(&w.window, "channel");
+    ch.search.set_text("in it");
+    ch.search.emit_by_name::<()>("activate", &[]);
+    until("searched in it", || shown() == ["Found 10001", "Found 10007"]);
+    ch.tabs[3].emit_clicked();
+    until("another page than asked for", || ch.pages.visible_child_name().as_deref() == Some("status"));
+    w.nav.pop_to_tag("home");
     // signed out: nothing of it stays, and the search does
     session.take();
+    let public = splash_media::playlists::Playlist { place: playlists::Place::YouTube("PLpublic".into()), title: "Public".into(), entries: vec![], count: 0, picture: String::new(), editable: false };
     until("it is signed out", || {
         m.read_feeds();
         !m.feeds.is_visible() && m.found.n_items() == 0
     });
+    w.open_card(&splash_media::home::Card::list(&public));
+    until("a playlist without an account", || names() == ["Video 1"]);
+    w.nav.pop_to_tag("home");
     w.play(&found[0]);
     until("the online video", || p.position.get() > 0.5 && p.now.borrow().uri == found[0].uris[0]);
     assert_eq!(p.now.borrow().title, "Online & Video");
+    // what the page says about it: chapters, and subtitles somebody reads
+    until("its chapters", || p.chapters.n_items() == 3 && p.chapters_button.is_visible());
+    let labels = || {
+        let s = p.tracks.item_link(0, "section").unwrap();
+        (0..s.n_items()).filter_map(|i| s.item_attribute_value(i, "label", None)?.get::<String>()).collect::<Vec<_>>()
+    };
+    until("its subtitles", || labels().iter().any(|l| l == "German · de") && labels().iter().any(|l| l == "English, automatic · en"));
+    assert!(!labels().iter().any(|l| l.contains("af")), "{:?}", labels());
+    let sid = p.mpv.get("track-list").as_array().unwrap().iter().find(|t| t["lang"] == "de").unwrap()["id"].to_string();
+    p.actions.activate_action("subtitles", Some(&sid.to_variant()));
+    until("it is fetched and shown", || p.mpv.get("sub-text") == "From the page");
+    p.actions.activate_action("chapter", Some(&"1".to_variant()));
+    assert_eq!(p.chapter_marks(), [20.0, 60.0]);
+    assert!(p.seek_words(0.0).unwrap().ends_with("0:00 · One") && p.seek_words(9999.0).unwrap().ends_with(" · Three"));
+    until("the second chapter", || p.position.get() >= 20.0 && state("chapter") == "1");
+    p.poke();
+    shot(&w.window, "chapters");
+    assert!(w.window.lookup_action("channel").unwrap().is_enabled());
+    gtk::prelude::WidgetExt::activate_action(&w.window, "win.channel", None).unwrap();
+    until("its channel", || page() == "home" && w.nav.visible_page().is_some_and(|p| p.title() == "The Channel"));
+    w.nav.pop_to_tag("home");
     // with the cookies of the default browser, and only after it was asked for
     let last = |n: usize| asked.borrow().iter().rev().nth(n).unwrap().clone();
     assert_ne!(last(0)[0], "--cookies-from-browser");
@@ -499,6 +626,18 @@ fn main() {
     until("the next one", || last(0)[0] == "--cookies-from-browser" && last(0).last().unwrap().ends_with("v=1"));
     p.open(&["https://notyoutube.com/v=1".into()]);
     until("another site", || last(0).last().unwrap().contains("notyoutube") && last(0)[0] != "--cookies-from-browser");
+    // signed in on youtube.com in the default browser: that does too
+    std::fs::create_dir_all(home.join(".mozilla/firefox/x.default")).unwrap();
+    let made = Command::new("python3").args(["-I", "-c", "import sqlite3,sys\nd=sqlite3.connect(sys.argv[1])\nd.execute('create table moz_cookies(host,name,value,path,expiry,isSecure)')\nfor h,n in (('.youtube.com','SAPISID'),('.youtube.com','LOGIN_INFO'),('.bank.test','SECRET')): d.execute('insert into moz_cookies values(?,?,?,?,?,?)',(h,n,'v','/',4102444800,1))\nd.commit()"]).arg(home.join(".mozilla/firefox/x.default/cookies.sqlite")).status().unwrap();
+    assert!(made.success());
+    if glib::find_program_in_path("yt-dlp").is_some() {
+        until("the browser's recommendations", || {
+            m.read_feeds();
+            settle(200);
+            m.feeds.is_visible() && !m.feed_buttons[0].is_active() && says(m.start.upcast_ref(), "For You") || { m.show_feed(0); titles(&m.found) == ["For You"] }
+        });
+        println!("gui: the browser's session ok");
+    }
     // one that is gone: said, and back
     w.play(&found[1]);
     until("back at home", || page() == "home" && !p.playing_something());
@@ -557,6 +696,12 @@ fn main() {
     w.window.set_default_size(360, 600);
     settle(600);
     shot(&w.window, "narrow");
+    w.home.stack.set_visible_child_name("online");
+    w.home.look_for("cats");
+    until("results in a narrow window", || w.home.found.n_items() >= 24);
+    settle(400);
+    assert!(w.window.width() <= 360, "{} wide", w.window.width());
+    shot(&w.window, "narrow-online");
     w.window.close();
     drop(w);
     settle(300);

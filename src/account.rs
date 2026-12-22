@@ -1,7 +1,7 @@
 //! What YouTube recommends the user, their subscriptions and their playlists. Settings →
 //! Accounts signs in (Surf shows Google's page); its service
 //! `com.splashos.Accounts` (SplashSettings' src/accounts.rs) hands out the
-//! session. With it this reads the pages of youtube.com, as a browser does:
+//! session. Without that, the session of the default browser does. With it this reads the pages of youtube.com, as a browser does:
 //! Google's API gives no recommendations.
 //!
 //! Changing a playlist is what YouTube's own website sends for it.
@@ -10,7 +10,8 @@
 //! without it (yt-dlp does not get it; see web.rs).
 
 use crate::playlists::{Entry, Place, Playlist};
-use crate::web::Video;
+use crate::web::{self, Video};
+use crate::youtube::*;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use serde_json::{json, Value};
@@ -18,6 +19,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// A page of YouTube.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,10 +46,10 @@ impl Feed {
     }
 }
 
-const AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
-const SITE: &str = "https://www.youtube.com";
-const SIGNED_OUT: &str = "YouTube signed you out. Sign out and in again in Settings, under Accounts.";
-const CHANGED: &str = "YouTube's page could not be read. Media may need an update.";
+pub const AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+pub const SITE: &str = "https://www.youtube.com";
+const SIGNED_OUT: &str = "YouTube signed you out. Sign in again in Settings, under Accounts, or in your browser.";
+pub const CHANGED: &str = "YouTube's page could not be read. Media may need an update.";
 
 const NOT_ALLOWED: &str = "Media may not use your account. You can allow it in Settings, under Accounts.";
 
@@ -59,6 +61,55 @@ fn ask(method: &str, args: Option<glib::Variant>, patient: bool) -> Result<glib:
 
 /// Whether there is a YouTube account; on a thread, as it can take a moment.
 pub fn signed_in() -> bool {
+    in_settings() || of_browser().is_some()
+}
+
+/// Reads the cookies of one site from a browser with yt-dlp's own code, and
+/// prints nothing else: the others never leave this program.
+const READER: &str = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+from yt_dlp.cookies import extract_cookies_from_browser
+name, _, profile = sys.argv[2].partition(":")
+class Quiet:
+    def __getattr__(self, _):
+        return lambda *a, **k: self
+    __enter__ = lambda s: s
+    __exit__ = lambda *a: None
+class Log:
+    def debug(self, *a, **k): pass
+    info = warning = error = debug
+    def progress_bar(self): return None
+for c in extract_cookies_from_browser(name, profile or None, Log()):
+    if c.domain.lstrip(".") in ("youtube.com", "www.youtube.com") and c.value is not None:
+        print(c.domain, "TRUE" if c.domain.startswith(".") else "FALSE", c.path, "TRUE" if c.secure else "FALSE", int(c.expires or 0), c.name, c.value, sep="\t")
+"#;
+
+/// The YouTube session of the default browser, when somebody is signed in
+/// there and Settings lets it.
+fn of_browser() -> Option<String> {
+    static LAST: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let browser = web::default_browser().filter(|_| web::may_use_cookies())?.1?;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // somebody may be signing in right now: looked at again sooner
+    if let Some((at, found)) = &*last {
+        if at.elapsed() < Duration::from_secs(if found.is_some() { 300 } else { 15 }) {
+            return found.clone();
+        }
+    }
+    let program = web::program();
+    let program = if program.is_absolute() { Some(program) } else { glib::find_program_in_path(program) };
+    let out = Command::new("timeout").args(["20", "python3", "-I", "-c", READER]).arg(program?).arg(browser).stdin(std::process::Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // as yt-dlp tells whether somebody is signed in
+    let has = |n: &str| text.lines().any(|l| l.split('\t').nth(5) == Some(n));
+    let found = Some(format!("# Netscape HTTP Cookie File\n{text}")).filter(|_| has("LOGIN_INFO") && (has("SAPISID") || has("__Secure-3PAPISID")));
+    last.replace((Instant::now(), found.clone()));
+    found
+}
+
+/// Signed in through Settings → Accounts.
+fn in_settings() -> bool {
     // (no such service: another distribution)
     ask("ListAccounts", None, false).is_ok_and(|r| r.child_value(0).get::<Vec<String>>().is_some_and(|l| l.iter().any(|s| s == "youtube")))
 }
@@ -94,17 +145,23 @@ struct Session {
 fn with<T>(f: impl FnOnce(&Session) -> Result<T, String>) -> Result<T, String> {
     static TURN: Mutex<()> = Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let session = ask("GetSession", Some(("youtube",).to_variant()), true).map_err(|e| match gio::DBusError::remote_error(&e) {
-        Some(name) if name.ends_with(".Denied") => NOT_ALLOWED.to_string(),
-        _ => "The account in Settings did not answer.".into(),
-    })?;
-    let first = session.child_value(0).get::<String>().unwrap_or_default();
+    let own = in_settings();
+    let first = if own {
+        let session = ask("GetSession", Some(("youtube",).to_variant()), true).map_err(|e| match gio::DBusError::remote_error(&e) {
+            Some(name) if name.ends_with(".Denied") => NOT_ALLOWED.to_string(),
+            _ => "The account in Settings did not answer.".into(),
+        })?;
+        session.child_value(0).get::<String>().unwrap_or_default()
+    } else {
+        of_browser().ok_or(SIGNED_OUT)?
+    };
     let files = Jar::new("cookies", &first).and_then(|old| Ok((old, Jar::new("renewed", "")?)));
     let (cookies, renewed) = files.map_err(|e| e.to_string())?;
     let s = Session { cookies, renewed, first };
     let r = f(&s)?;
     let now = s.text();
-    if now != s.first {
+    // a browser looks after its own
+    if own && now != s.first {
         // (it says no when the user signed out in the meantime)
         if let Err(e) = ask("RenewSession", Some(("youtube", now).to_variant()), false) {
             eprintln!("splash-media: the YouTube session was not renewed: {e}");
@@ -130,8 +187,8 @@ impl Session {
         if !o.status.success() {
             let said = String::from_utf8_lossy(&o.stderr).into_owned();
             return Err(match o.status.code() {
-                Some(5..=7) => "There is no internet connection.",
-                Some(28) => "YouTube took too long to answer.",
+                Some(5..=7) => OFFLINE,
+                Some(28) => SLOW,
                 Some(22) if said.contains("401") => SIGNED_OUT,
                 Some(22) if !more.is_empty() => "YouTube did not accept the change.",
                 _ => "YouTube did not answer.",
@@ -296,75 +353,6 @@ fn actions(c: &Change) -> Result<Value, String> {
     })
 }
 
-/// An id goes into an address: nothing else may.
-fn known(id: &str) -> Result<&str, String> {
-    let ok = (2..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
-    if ok { Ok(id) } else { Err("That is no playlist of YouTube.".into()) }
-}
-
-/// Calls `f` with everything called `name`.
-fn find(v: &Value, name: &str, f: &mut impl FnMut(&Value)) {
-    match v {
-        Value::Array(a) => a.iter().for_each(|v| find(v, name, f)),
-        Value::Object(o) => o.iter().for_each(|(k, v)| if k == name { f(v) } else { find(v, name, f) }),
-        _ => {}
-    }
-}
-
-fn first(v: &Value, name: &str) -> Option<Value> {
-    let mut r = None;
-    find(v, name, &mut |v| {
-        r.get_or_insert_with(|| v.clone());
-    });
-    r
-}
-
-/// Where the rest of the list is.
-fn continuation(v: &Value) -> Option<String> {
-    let mut last = None;
-    for name in ["continuationItemRenderer", "continuationItemViewModel"] {
-        // the page has others too: of the comments, of what it recommends
-        let within = first(v, "playlistVideoListRenderer").or_else(|| first(v, "continuationItems")).or_else(|| first(v, "itemSectionRenderer")).unwrap_or_default();
-        find(&within, name, &mut |c| last = first(c, "continuationCommand").and_then(|c| c["token"].as_str().map(String::from)).or(last.take()));
-    }
-    last
-}
-
-fn contents(id: &str, data: &Value) -> Playlist {
-    let mut all = Vec::new();
-    entries(&data["contents"], &mut all);
-    let title = first(&data["metadata"], "playlistMetadataRenderer").and_then(|m| m["title"].as_str().map(String::from)).or_else(|| first(&data["header"], "pageTitle").and_then(|t| t.as_str().map(String::from))).unwrap_or_default();
-    // an empty one of the user has the button that deletes it
-    let editable = id != "LL" && (all.iter().any(|e| !e.set_id.is_empty()) || ["isEditable", "editableDetails"].iter().any(|k| first(data, k).is_some_and(|v| v != false)) || first(data, "deletePlaylistEndpoint").or_else(|| first(data, "deletePlaylistServiceEndpoint")).is_some());
-    Playlist { place: Place::YouTube(id.into()), title, count: all.len(), picture: all.first().map(Entry::art).unwrap_or_default(), entries: all, editable }
-}
-
-/// The videos of a playlist's page, in order. The same one can be in it twice.
-fn entries(v: &Value, all: &mut Vec<Entry>) {
-    match v {
-        Value::Array(a) => a.iter().for_each(|v| entries(v, all)),
-        Value::Object(o) => {
-            for (k, v) in o {
-                let video = match k.as_str() {
-                    "lockupViewModel" => lockup(v),
-                    // what YouTube recommends below it
-                    "playlistVideoRenderer" if v["style"] == "PLAYLIST_VIDEO_RENDERER_STYLE_RECOMMENDED_VIDEO" => None,
-                    "playlistVideoRenderer" => renderer(v),
-                    _ => {
-                        entries(v, all);
-                        continue;
-                    }
-                };
-                if let Some(e) = video {
-                    let set_id = first(v, "setVideoId").and_then(|s| s.as_str().map(String::from)).unwrap_or_default();
-                    all.push(Entry { set_id, ..Entry::from(&e) });
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn lists(data: &Value) -> Vec<Playlist> {
     let mut all: Vec<Playlist> = Vec::new();
     let mut put = |id: Option<&str>, title: String, about: &Value, count: usize| {
@@ -387,12 +375,6 @@ fn lists(data: &Value) -> Vec<Playlist> {
     all
 }
 
-impl From<&Video> for Entry {
-    fn from(v: &Video) -> Entry {
-        Entry { uri: v.url.clone(), title: v.title.clone(), artist: v.channel.clone(), length: v.duration, picture: v.picture.clone(), ..Default::default() }
-    }
-}
-
 /// What the page shows.
 fn data(html: &str) -> Result<Value, String> {
     let data = ["var ytInitialData = ", "window[\"ytInitialData\"] = "].iter().find_map(|m| html.split_once(m)).ok_or_else(|| if html.contains("accounts.google.com") { SIGNED_OUT } else { CHANGED })?.1;
@@ -402,92 +384,6 @@ fn data(html: &str) -> Result<Value, String> {
         return Err(SIGNED_OUT.into());
     }
     Ok(data)
-}
-
-fn videos(data: &Value) -> Vec<Video> {
-    let mut found = Vec::new();
-    collect(&data["contents"], &mut found);
-    found
-}
-
-fn collect(v: &Value, found: &mut Vec<Video>) {
-    match v {
-        Value::Array(a) => a.iter().for_each(|v| collect(v, found)),
-        Value::Object(o) => {
-            for (k, v) in o {
-                let video = match k.as_str() {
-                    "adSlotRenderer" => continue,
-                    "lockupViewModel" => lockup(v),
-                    "videoRenderer" | "gridVideoRenderer" => renderer(v),
-                    _ => {
-                        collect(v, found);
-                        continue;
-                    }
-                };
-                if let Some(video) = video.filter(|v| found.iter().all(|f| f.url != v.url)) {
-                    found.push(video);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The address of a video, if `id` is one.
-fn address(id: &Value) -> Option<String> {
-    let id = id.as_str()?;
-    (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then(|| format!("https://www.youtube.com/watch?v={id}"))
-}
-
-/// A picture large enough for a card, or the largest.
-fn picture(all: &Value) -> String {
-    let all: Vec<&Value> = all.as_array().into_iter().flatten().collect();
-    let width = |p: &&&Value| p["width"].as_i64().unwrap_or(0);
-    let p = all.iter().filter(|p| width(p) >= 320).min_by_key(width).or(all.iter().max_by_key(width));
-    p.and_then(|p| p["url"].as_str()).unwrap_or("").to_string()
-}
-
-/// "1:02:03" in seconds; 0 for "LIVE".
-fn seconds(s: &str) -> f64 {
-    s.trim().split(':').try_fold(0u32, |t, p| p.parse::<u32>().ok().and_then(|p| t.checked_mul(60)?.checked_add(p))).unwrap_or(0).into()
-}
-
-fn lockup(v: &Value) -> Option<Video> {
-    if v["contentType"].as_str().is_some_and(|t| t != "LOCKUP_CONTENT_TYPE_VIDEO") {
-        return None;
-    }
-    let thumbnail = &v["contentImage"]["thumbnailViewModel"];
-    let about = &v["metadata"]["lockupMetadataViewModel"];
-    let first = &about["metadata"]["contentMetadataViewModel"]["metadataRows"][0]["metadataParts"][0]["text"]["content"];
-    let mut length = 0.0;
-    texts(&thumbnail["overlays"], &mut |t| length = f64::max(length, seconds(t)));
-    Some(Video { url: address(&v["contentId"])?, title: about["title"]["content"].as_str()?.into(), channel: first.as_str().unwrap_or("").into(), duration: length, picture: picture(&thumbnail["image"]["sources"]) })
-}
-
-/// Every "text" in it.
-fn texts(v: &Value, f: &mut impl FnMut(&str)) {
-    match v {
-        Value::Array(a) => a.iter().for_each(|v| texts(v, f)),
-        Value::Object(o) => o.iter().for_each(|(k, v)| match v.as_str() {
-            Some(s) if k == "text" => f(s),
-            _ => texts(v, f),
-        }),
-        _ => {}
-    }
-}
-
-fn words(v: &Value) -> String {
-    match v["simpleText"].as_str() {
-        Some(s) => s.to_string(),
-        None => v["runs"].as_array().into_iter().flatten().filter_map(|r| r["text"].as_str()).collect(),
-    }
-}
-
-/// The older shape of a card.
-fn renderer(v: &Value) -> Option<Video> {
-    let text = words;
-    let channel = ["ownerText", "shortBylineText", "longBylineText"].iter().map(|k| text(&v[k])).find(|t| !t.is_empty()).unwrap_or_default();
-    Some(Video { url: address(&v["videoId"])?, title: text(&v["title"]), channel, duration: seconds(&text(&v["lengthText"])), picture: picture(&v["thumbnail"]["thumbnails"]) })
 }
 
 #[cfg(test)]
@@ -505,8 +401,8 @@ mod tests {
             {"videoRenderer":{"videoId":"../../../ab","title":{"simpleText":"no id"}}}]}};</script><script>more()</script>"#;
         let v = videos(&data(html).unwrap());
         assert_eq!(v, [
-            Video { url: "https://www.youtube.com/watch?v=abcdefghi_1".into(), title: "One".into(), channel: "Channel".into(), duration: 3723.0, picture: "https://i/m".into() },
-            Video { url: "https://www.youtube.com/watch?v=abcdefghi-2".into(), title: "Two".into(), channel: "C".into(), duration: 245.0, picture: "https://i/2".into() },
+            Video { url: "https://www.youtube.com/watch?v=abcdefghi_1".into(), title: "One".into(), channel: "Channel".into(), about: "1M views".into(), duration: 3723.0, picture: "https://i/m".into(), ..Default::default() },
+            Video { url: "https://www.youtube.com/watch?v=abcdefghi-2".into(), title: "Two".into(), channel: "C".into(), duration: 245.0, picture: "https://i/2".into(), ..Default::default() },
         ]);
     }
 

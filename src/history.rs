@@ -18,6 +18,8 @@ pub struct Entry {
     /// address of a picture (online videos)
     pub picture: String,
     pub subtitle: String,
+    /// id of the channel (online videos)
+    pub channel: String,
     pub kind: Kind,
 }
 
@@ -53,7 +55,7 @@ impl History {
         let entries = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
         let s = |v: &Value| v.as_str().unwrap_or("").to_string();
         let n = |v: &Value| v.as_f64().unwrap_or(0.0);
-        let entries = entries.iter().map(|e| Entry { uri: s(&e["uri"]), title: s(&e["title"]), position: n(&e["position"]), duration: n(&e["duration"]), picture: s(&e["picture"]), subtitle: s(&e["subtitle"]), kind: KINDS.iter().find(|k| e["kind"] == k.1).map_or(Kind::Video, |k| k.0) }).filter(|e| !e.uri.is_empty()).collect();
+        let entries = entries.iter().map(|e| Entry { uri: s(&e["uri"]), title: s(&e["title"]), position: n(&e["position"]), duration: n(&e["duration"]), picture: s(&e["picture"]), subtitle: s(&e["subtitle"]), channel: s(&e["channel"]), kind: KINDS.iter().find(|k| e["kind"] == k.1).map_or(Kind::Video, |k| k.0) }).filter(|e| !e.uri.is_empty()).collect();
         History { path, entries: RefCell::new(entries), enabled: Cell::new(true) }
     }
 
@@ -69,8 +71,24 @@ impl History {
         self.save();
     }
 
-    pub fn forget(&self, uri: &str) {
-        self.entries.borrow_mut().retain(|e| e.uri != uri);
+    /// Gives what was there, and at which place, for `put_back`.
+    pub fn forget(&self, uri: &str) -> Option<(usize, Entry)> {
+        let at = self.entries.borrow().iter().position(|e| e.uri == uri)?;
+        let e = self.entries.borrow_mut().remove(at);
+        self.save();
+        Some((at, e))
+    }
+
+    pub fn put_back(&self, (at, e): (usize, Entry)) {
+        {
+            let mut all = self.entries.borrow_mut();
+            // seen again in the meantime
+            if all.iter().any(|o| o.uri == e.uri) {
+                return;
+            }
+            let at = at.min(all.len());
+            all.insert(at, e);
+        }
         self.save();
     }
 
@@ -97,7 +115,7 @@ impl History {
     }
 
     fn save(&self) {
-        let all: Vec<Value> = self.entries.borrow().iter().map(|e| json!({ "uri": e.uri, "title": e.title, "position": e.position, "duration": e.duration, "picture": e.picture, "subtitle": e.subtitle, "kind": KINDS.iter().find(|k| k.0 == e.kind).map_or("video", |k| k.1) })).collect();
+        let all: Vec<Value> = self.entries.borrow().iter().map(|e| json!({ "uri": e.uri, "title": e.title, "position": e.position, "duration": e.duration, "picture": e.picture, "subtitle": e.subtitle, "channel": e.channel, "kind": KINDS.iter().find(|k| k.0 == e.kind).map_or("video", |k| k.1) })).collect();
         if let Some(d) = self.path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
