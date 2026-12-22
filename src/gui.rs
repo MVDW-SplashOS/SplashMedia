@@ -152,6 +152,13 @@ impl Window {
             }
         });
         w.home.refresh();
+        // back from Settings, signed in or out
+        let home = Rc::downgrade(&w.home);
+        w.window.connect_is_active_notify(move |w| {
+            if let Some(h) = home.upgrade().filter(|_| w.is_active()) {
+                h.read_feeds();
+            }
+        });
         Ok(w)
     }
 
@@ -176,6 +183,17 @@ impl Window {
         self.pages.set_visible_child_name("home");
         self.show_mini();
         self.home.refresh();
+    }
+
+    /// A page of SplashOS Settings.
+    fn show_settings(&self, page: &str) {
+        let Some(bus) = self.window.application().and_then(|a| a.dbus_connection()) else { return };
+        let args = ("show-panel", vec![page.to_variant()], std::collections::HashMap::<String, glib::Variant>::new()).to_variant();
+        bus.call(Some("com.splashos.Settings"), "/com/splashos/Settings", "org.freedesktop.Application", "ActivateAction", Some(&args), None, gio::DBusCallFlags::NONE, -1, gio::Cancellable::NONE, |r| {
+            if let Err(e) = r {
+                eprintln!("splash-player: Settings: {e}");
+            }
+        });
     }
 
     fn at_home(&self) -> bool {
@@ -213,16 +231,8 @@ impl Window {
             w.home_history().clear();
             w.home.refresh();
         });
-        add("settings", &["<Ctrl>comma"], |w| {
-            let Some(bus) = w.window.application().and_then(|a| a.dbus_connection()) else { return };
-            let panel = vec![format!("app/{APP_ID}").to_variant()];
-            let args = ("show-panel", panel, std::collections::HashMap::<String, glib::Variant>::new()).to_variant();
-            bus.call(Some("com.splashos.Settings"), "/com/splashos/Settings", "org.freedesktop.Application", "ActivateAction", Some(&args), None, gio::DBusCallFlags::NONE, -1, gio::Cancellable::NONE, |r| {
-                if let Err(e) = r {
-                    eprintln!("splash-player: Settings: {e}");
-                }
-            });
-        });
+        add("settings", &["<Ctrl>comma"], |w| w.show_settings(&format!("app/{APP_ID}")));
+        add("accounts", &[], |w| w.show_settings("accounts"));
         add("close", &["<Ctrl>w", "<Ctrl>q"], |w| w.window.close());
     }
 

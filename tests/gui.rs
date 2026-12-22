@@ -70,6 +70,21 @@ fn serve(file: &Path) -> u16 {
     port
 }
 
+/// YouTube, signed in: renews the session with every page.
+const CURL: &str = r#"#!/bin/sh
+for a; do
+  [ "$last" = --cookie ] && jar=$a
+  [ "$last" = --cookie-jar ] && new=$a
+  last=$a
+done
+case $last in
+  */feed/subscriptions) grep -q 'renewed 1' "$jar" || exit 22; title="From a Friend"; echo "renewed 2" | tr -d '\n' > "$new" ;;
+  https://www.youtube.com/) title="For You"; echo "renewed 1" | tr -d '\n' > "$new" ;;
+  *) exit 6 ;;
+esac
+echo '<script>var ytInitialData = {"contents":[{"lockupViewModel":{"contentId":"abcdefghijk","metadata":{"lockupMetadataViewModel":{"title":{"content":"'"$title"'"}}}}}]};</script>'
+"#;
+
 fn main() {
     strict();
     // a failure ends the test at once: mpv's threads would keep it alive
@@ -224,14 +239,43 @@ fn main() {
     shot(&w.window, "music");
     p.page.set_show_sidebar(false);
 
-    // YouTube
+    // signed in, in Settings: YouTube's recommendations
     w.show_home();
+    assert!(!m.feeds.is_visible());
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("curl"), CURL).unwrap();
+    std::fs::set_permissions(bin.join("curl"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    let session = splash_player::account::session();
+    assert!(session.starts_with(&home), "{session:?}");
+    std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+    std::fs::write(&session, "old").unwrap();
+    m.stack.set_visible_child_name("youtube");
+    m.read_feeds();
+    until("recommendations", || titles(&m.found) == ["For You"]);
+    until("the session is renewed", || std::fs::read_to_string(&session).unwrap() == "renewed 2");
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&session).unwrap().permissions()) & 0o777, 0o600);
+    settle(300);
+    shot(&w.window, "recommended");
+    m.feed_buttons[1].emit_clicked();
+    assert_eq!(titles(&m.found), ["From a Friend"]);
+    m.stack.set_visible_child_name("home");
+    settle(300);
+    shot(&w.window, "signed-in");
+
+    // YouTube
     m.stack.set_visible_child_name("youtube");
     m.look_for("--exec x");
     until("results", || m.found.n_items() == 2);
     assert_eq!(asked.borrow().last().unwrap()[2..], ["--".to_string(), "ytsearch24:--exec x".to_string()]);
     shot(&w.window, "youtube");
     let found = m.cards(&m.found, 9);
+    assert!(m.feed_buttons.iter().all(|b| !b.is_active()));
+    // signed out: nothing of it stays, and the search does
+    std::fs::remove_file(&session).unwrap();
+    m.read_feeds();
+    assert!(!m.feeds.is_visible() && m.found.n_items() == 0);
     w.play(&found[0]);
     until("the online video", || p.position.get() > 0.5 && p.now.borrow().uri == found[0].uris[0]);
     assert_eq!(p.now.borrow().title, "Online & Video");

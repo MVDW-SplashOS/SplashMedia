@@ -1,3 +1,4 @@
+pub mod account;
 pub mod gui;
 pub mod history;
 pub mod home;

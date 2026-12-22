@@ -1,6 +1,7 @@
 //! The media centre: what you were watching, the videos and music of this
 //! computer, and YouTube.
 
+use crate::account::{self, Feed};
 use crate::history::History;
 use crate::library::{self, Item};
 use crate::player::clock;
@@ -11,10 +12,13 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const WIDTH: i32 = 220;
 /// Cards in a row of the start page.
 const ROW: usize = 12;
+/// How long YouTube's pages are good for.
+const FRESH: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -68,6 +72,8 @@ impl Pictures {
 
 type Play = Rc<dyn Fn(&Card)>;
 
+const NO_ACCOUNT: &str = "Nothing is sent before you search. Sign in to Google in Settings to see your recommendations and subscriptions here.";
+
 pub struct Home {
     pub page: adw::ToolbarView,
     pub header: adw::HeaderBar,
@@ -78,6 +84,14 @@ pub struct Home {
     pub search: gtk::SearchEntry,
     pub start: gtk::Box,
     pub web_pages: gtk::Stack,
+    /// Recommended, Subscriptions: only when signed in
+    pub feeds: gtk::Box,
+    pub feed_buttons: Vec<gtk::ToggleButton>,
+    feed_cards: RefCell<[Vec<Card>; 2]>,
+    feed_error: RefCell<Option<String>>,
+    feeds_read: Cell<Option<Instant>>,
+    feeds_busy: Cell<bool>,
+    accounts: gtk::Button,
     start_pages: gtk::Stack,
     pages: Vec<(gtk::Stack, gio::ListStore)>,
     web_status: adw::StatusPage,
@@ -203,13 +217,23 @@ impl Home {
 
         // YouTube
         let search = gtk::SearchEntry::builder().placeholder_text("Search YouTube").hexpand(true).build();
-        let web_status = status("system-search-symbolic", "Search YouTube", "Nothing is sent before you search. Watching works without an account.");
+        let web_status = status("system-search-symbolic", "Search YouTube", NO_ACCOUNT);
+        let accounts = gtk::Button::builder().label("_Accounts…").use_underline(true).action_name("win.accounts").halign(gtk::Align::Center).css_classes(["pill"]).build();
+        web_status.set_child(Some(&accounts));
         let web_pages = gtk::Stack::builder().vexpand(true).build();
         web_pages.add_named(&web_status, Some("status"));
         web_pages.add_named(&gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).halign(gtk::Align::Center).valign(gtk::Align::Center).build(), Some("busy"));
         web_pages.add_named(&grid(&found, &pictures, &play), Some("grid"));
         let web = gtk::Box::new(gtk::Orientation::Vertical, 0);
         web.append(&adw::Clamp::builder().maximum_size(500).child(&search).margin_top(12).margin_bottom(6).margin_start(12).margin_end(12).build());
+        let feeds = gtk::Box::builder().css_classes(["linked"]).halign(gtk::Align::Center).margin_top(6).margin_bottom(6).visible(false).build();
+        let mut feed_buttons: Vec<gtk::ToggleButton> = Vec::new();
+        for f in Feed::ALL {
+            let b = gtk::ToggleButton::with_label(f.title());
+            feeds.append(&b);
+            feed_buttons.push(b);
+        }
+        web.append(&feeds);
         web.append(&web_pages);
         stack.add_titled_with_icon(&web, Some("youtube"), "YouTube", "network-server-symbolic");
 
@@ -220,7 +244,7 @@ impl Home {
 
         let dir = |d, name: &str| glib::user_special_dir(d).unwrap_or_else(|| glib::home_dir().join(name));
         let h = Rc::new(Home {
-            page, header, stack, videos, music, found, search, start, web_pages, start_pages, pages, web_status, history, ask, asking: RefCell::default(), turn: Cell::new(0), scanning: Cell::new(false), play, pictures,
+            page, header, stack, videos, music, found, search, start, web_pages, feeds, feed_buttons, feed_cards: RefCell::default(), feed_error: RefCell::default(), feeds_read: Cell::new(None), feeds_busy: Cell::new(false), accounts, start_pages, pages, web_status, history, ask, asking: RefCell::default(), turn: Cell::new(0), scanning: Cell::new(false), play, pictures,
             dirs: (dir(glib::UserDirectory::Videos, "Videos"), dir(glib::UserDirectory::Music, "Music")),
         });
         let me = Rc::downgrade(&h);
@@ -229,11 +253,28 @@ impl Home {
                 h.look_for(s.text().trim());
             }
         });
+        // an emptied search goes back to what YouTube recommends
+        let me = Rc::downgrade(&h);
+        h.search.connect_search_changed(move |s| {
+            if let Some(h) = me.upgrade().filter(|h| s.text().is_empty() && h.feeds.is_visible() && h.feed_shown().is_none()) {
+                h.show_feed(0);
+            }
+        });
+        for (i, b) in h.feed_buttons.iter().enumerate() {
+            let me = Rc::downgrade(&h);
+            b.connect_clicked(move |_| {
+                if let Some(h) = me.upgrade() {
+                    h.search.set_text("");
+                    h.show_feed(i);
+                }
+            });
+        }
         h
     }
 
     /// Reads the folders again, on a thread, and shows what is there.
     pub fn refresh(self: &Rc<Self>) {
+        self.read_feeds();
         self.show_start();
         if self.scanning.replace(true) {
             return;
@@ -276,7 +317,7 @@ impl Home {
             source: gio::File::for_uri(&e.uri).path().map_or(Source::Web(e.picture.clone()), Source::File),
             title: e.title.clone(), subtitle: format!("{} left", clock(e.duration - e.position)), progress: e.position / e.duration, length: String::new(), square: false, uris: vec![e.uri.clone()],
         }).collect();
-        for (title, cards) in [("Continue Watching", on), ("New Videos", self.cards(&self.videos, ROW)), ("Music", self.cards(&self.music, ROW))] {
+        for (title, cards) in [("Continue Watching", on), ("Recommended", self.feed_cards.borrow()[0].iter().take(ROW).cloned().collect()), ("Subscriptions", self.feed_cards.borrow()[1].iter().take(ROW).cloned().collect()), ("New Videos", self.cards(&self.videos, ROW)), ("Music", self.cards(&self.music, ROW))] {
             if !cards.is_empty() {
                 self.row(title, &cards);
             }
@@ -304,6 +345,92 @@ impl Home {
         self.start.append(&part);
     }
 
+    fn say(&self, title: &str, text: &str, accounts: bool) {
+        self.web_status.set_title(title);
+        self.web_status.set_description(Some(&glib::markup_escape_text(text)));
+        self.accounts.set_visible(accounts);
+        self.web_pages.set_visible_child_name("status");
+    }
+
+    /// Which of the feeds is in sight.
+    fn feed_shown(&self) -> Option<usize> {
+        self.feed_buttons.iter().position(|b| b.is_active())
+    }
+
+    pub fn show_feed(&self, at: usize) {
+        // a search that is still going on does not count any more
+        self.turn.set(self.turn.get() + 1);
+        if let Some(p) = self.asking.take() {
+            p.force_exit();
+        }
+        for (i, b) in self.feed_buttons.iter().enumerate() {
+            b.set_active(i == at);
+        }
+        let cards = self.feed_cards.borrow()[at].clone();
+        if !cards.is_empty() {
+            self.put(&self.found, cards);
+            self.web_pages.set_visible_child_name("grid");
+        } else if self.feeds_busy.get() {
+            self.web_pages.set_visible_child_name("busy");
+        } else if let Some(e) = &*self.feed_error.borrow() {
+            self.say("YouTube Did Not Answer", e, true);
+        } else {
+            self.say("Nothing Here", "YouTube's page has no videos.", false);
+        }
+    }
+
+    /// Reads YouTube's pages when somebody is signed in and they are old.
+    pub fn read_feeds(self: &Rc<Self>) {
+        if !account::signed_in() {
+            // signed out in the meantime
+            if self.feeds.is_visible() {
+                self.feeds.set_visible(false);
+                self.feed_cards.take();
+                self.feeds_read.set(None);
+                self.feed_buttons.iter().for_each(|b| b.set_active(false));
+                self.found.remove_all();
+                self.say("Search YouTube", NO_ACCOUNT, true);
+            }
+            return;
+        }
+        if self.feeds_busy.get() || self.feeds_read.get().is_some_and(|t| t.elapsed() < FRESH) {
+            return;
+        }
+        self.feeds_busy.set(true);
+        if !self.feeds.is_visible() {
+            self.feeds.set_visible(true);
+            if self.search.text().is_empty() {
+                self.show_feed(0);
+            }
+        }
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let mut error = None;
+            for (i, feed) in Feed::ALL.into_iter().enumerate() {
+                let r = gio::spawn_blocking(move || account::read(feed)).await.unwrap_or_else(|_| Err("Reading YouTube's page failed.".into()));
+                let Some(h) = me.upgrade() else { return };
+                // signed out while it was read
+                if !account::signed_in() {
+                    h.feeds_busy.set(false);
+                    return h.refresh();
+                }
+                match r {
+                    Ok(v) => h.feed_cards.borrow_mut()[i] = v.iter().map(online).collect(),
+                    Err(e) => error = Some(e),
+                }
+                h.show_start();
+            }
+            let Some(h) = me.upgrade() else { return };
+            h.feeds_busy.set(false);
+            // after an error, again at the next look
+            h.feeds_read.set(error.is_none().then(Instant::now));
+            h.feed_error.replace(error);
+            if let Some(at) = h.feed_shown() {
+                h.show_feed(at);
+            }
+        });
+    }
+
     pub fn look_for(self: &Rc<Self>, words: &str) {
         if words.is_empty() {
             return;
@@ -313,6 +440,7 @@ impl Home {
         if let Some(p) = self.asking.take() {
             p.force_exit();
         }
+        self.feed_buttons.iter().for_each(|b| b.set_active(false));
         self.web_pages.set_visible_child_name("busy");
         let me = Rc::downgrade(self);
         let p = web::search(&self.ask, words, move |r| {
@@ -327,9 +455,7 @@ impl Home {
                 Ok(_) => ("Nothing Found", "Try other words.".to_string()),
                 Err(e) => ("YouTube Did Not Answer", e),
             };
-            h.web_status.set_title(title);
-            h.web_status.set_description(Some(&glib::markup_escape_text(&text)));
-            h.web_pages.set_visible_child_name("status");
+            h.say(title, &text, false);
         });
         self.asking.replace(p);
     }

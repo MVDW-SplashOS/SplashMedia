@@ -7,8 +7,9 @@ so it plays what mpv plays; the window follows GNOME's design.
 - **Home**: what you were watching, new videos, your music.
 - **Videos** and **Music** from your Videos and Music folders; albums are
   folders.
-- **YouTube**: search and watch, through yt-dlp. No account and no Google
-  API; nothing is sent before you search.
+- **YouTube**: search and watch, through yt-dlp. Nothing is sent before you
+  search. Sign in to Google in Settings, under Accounts, and your
+  recommendations and subscriptions are here and on Home.
 - **Player**: controls that go away by themselves, a playlist beside the
   picture, subtitles (also from a file you drop on it), audio tracks,
   chapters, speed, repeat, shuffle, pictures of the film.
@@ -17,8 +18,18 @@ so it plays what mpv plays; the window follows GNOME's design.
 
 Its settings are in Settings, under Apps.
 
-Not there yet: signing in to YouTube for your own recommendations and
-subscriptions, film posters and descriptions, playlists you can save.
+Not there yet: film posters and descriptions, playlists you can save, telling
+YouTube what you watched.
+
+## The Google account
+
+Google's API gives no recommendations, so this works as in Grayjay: you sign
+in on Google's own page, and Media Player reads youtube.com with that session,
+as a browser does. When YouTube changes its pages, `src/account.rs` has to
+follow. The page comes from Surf (`surf-browser --sign-in`); only YouTube's
+cookies are kept, in `~/.local/share/splashos/accounts/google.cookies`,
+readable for you alone but not encrypted. Searching and playing do not use
+them.
 
 | Key | |
 |-----|---|
@@ -39,6 +50,7 @@ subscriptions, film posters and descriptions, playlists you can save.
 | `src/player.rs` | the player: controls, playlist, menus |
 | `src/home.rs` | the media centre |
 | `src/library.rs` | the files in Videos and Music, and their pictures |
+| `src/account.rs` | recommendations and subscriptions |
 | `src/web.rs` | YouTube, through yt-dlp |
 | `src/history.rs` | where you stopped |
 | `src/prefs.rs` | the settings |
