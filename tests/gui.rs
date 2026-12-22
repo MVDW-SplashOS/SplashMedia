@@ -127,6 +127,14 @@ fn main() {
         std::process::exit(101);
     }));
     let home = std::env::temp_dir().join(format!("splash-media-home-{}", std::process::id()));
+    // YouTube's thumbnails: WebP, called something else
+    let thumb = home.join("thumb.jpg");
+    ffmpeg("-f lavfi -i testsrc2=s=360x202:d=1 -frames:v 1 -c:v libwebp -f webp", &thumb);
+    assert!(std::fs::read(&thumb).unwrap().starts_with(b"RIFF"));
+    assert_eq!(library::readable(&thumb).as_ref(), Some(&thumb));
+    assert_eq!(gdk::Texture::from_filename(&thumb).unwrap().width(), 360);
+    std::fs::write(&thumb, "<html>").unwrap();
+    assert!(library::readable(&thumb).is_none() && !thumb.exists());
     let (videos, music) = (home.join("Videos"), home.join("Music"));
     std::fs::create_dir_all(&videos).unwrap();
     std::fs::write(home.join("s.srt"), "1\n00:00:00,000 --> 00:01:30,000\nHello from the subtitles\n").unwrap();

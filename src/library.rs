@@ -251,9 +251,27 @@ pub fn download(url: &str) -> Option<PathBuf> {
     }
     let to = cache(url);
     if to.is_file() {
-        return Some(to);
+        return readable(&to);
     }
-    make(&to, |part| run("curl", &["--silent", "--fail", "--location", "--proto", "=https", "--max-time", "15", "--max-filesize", "3000000", "--user-agent", "Mozilla/5.0", "--output"].map(AsRef::as_ref).into_iter().chain([part.as_os_str(), "--".as_ref(), url.as_ref()]).collect::<Vec<_>>()))
+    let got = make(&to, |part| run("curl", &["--silent", "--fail", "--location", "--proto", "=https", "--max-time", "15", "--max-filesize", "3000000", "--user-agent", "Mozilla/5.0", "--output"].map(AsRef::as_ref).into_iter().chain([part.as_os_str(), "--".as_ref(), url.as_ref()]).collect::<Vec<_>>()))?;
+    readable(&got)
+}
+
+/// GTK reads JPEG and PNG; sites send WebP and AVIF whatever the address
+/// says. Those become a JPEG, in the same place.
+pub fn readable(path: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(8).read_to_end(&mut head).ok()?;
+    if head.starts_with(&[0xff, 0xd8]) || head.starts_with(b"\x89PNG") {
+        return Some(path.into());
+    }
+    let made = make(path, |part| run("ffmpeg", &["-v", "error", "-nostdin", "-i"].map(AsRef::<std::ffi::OsStr>::as_ref).into_iter().chain([path.as_os_str()]).chain(["-frames:v", "1", "-update", "1", "-y"].map(AsRef::as_ref)).chain([part.as_os_str()]).collect::<Vec<_>>()));
+    if made.is_none() {
+        // not a picture: another time it may be
+        let _ = std::fs::remove_file(path);
+    }
+    made
 }
 
 #[cfg(test)]
