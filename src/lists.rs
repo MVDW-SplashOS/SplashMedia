@@ -2,7 +2,7 @@
 
 use crate::account::{self, Change};
 use crate::gui::Window;
-use crate::home::{show_picture, Card, Source, What};
+use crate::home::{show_picture, Card, Source, Spot, What};
 use crate::library;
 use crate::player::clock;
 use crate::playlists::{Entry, Place, Playlist};
@@ -572,7 +572,7 @@ pub fn add_to_playlist(w: &Rc<Window>, entries: Vec<Entry>) -> adw::Dialog {
     let new = adw::PreferencesGroup::builder().title(if making { "" } else { "New Playlist" }).build();
     let name = adw::EntryRow::builder().title("Name").build();
     let keep = adw::ComboRow::builder().title("Keep It").model(&gtk::StringList::new(&["On This Computer", "On YouTube"])).visible(videos.is_some()).build();
-    if making && w.home.stack.visible_child_name().as_deref() == Some("online") {
+    if making && w.home.spot.get() == Spot::OnlineLists {
         keep.set_selected(1);
     }
     let make = gtk::Button::builder().label(if making { "_Create" } else { "_Create and Add" }).use_underline(true).css_classes(["pill", "suggested-action"]).halign(gtk::Align::Center).margin_top(18).sensitive(false).build();

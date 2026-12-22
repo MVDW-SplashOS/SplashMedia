@@ -3,7 +3,7 @@
 
 use crate::channel::Channel;
 use crate::history::History;
-use crate::home::{Card, Hands, Home, What};
+use crate::home::{Card, Hands, Home, Spot, What};
 use crate::library::{self, Kind};
 use crate::lists::{self, Collection};
 use crate::player::Player;
@@ -25,6 +25,8 @@ pub struct Window {
     pub home: Rc<Home>,
     pub player: Rc<Player>,
     pub viewer: Rc<Viewer>,
+    /// the sidebar, and beside it
+    pub split: adw::NavigationSplitView,
     /// the media centre, and albums and playlists over it
     pub nav: adw::NavigationView,
     pub collection: RefCell<Option<Rc<Collection>>>,
@@ -132,7 +134,8 @@ impl Window {
         second.append(Some("_Settings"), Some("win.settings"));
         second.append(Some("_About Media"), Some("app.about"));
         menu.append_section(None, &second);
-        home.header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Main Menu").primary(true).build());
+        let side_bar = adw::HeaderBar::new();
+        side_bar.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Main Menu").primary(true).build());
 
         // the bar with what plays, below the media centre
         let mini_title = gtk::Label::builder().ellipsize(pango::EllipsizeMode::End).xalign(0.0).hexpand(true).css_classes(["heading"]).build();
@@ -148,9 +151,15 @@ impl Window {
         let mini = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideUp).child(&bar).build();
         let nav = adw::NavigationView::new();
         nav.add(&adw::NavigationPage::builder().title("Media").tag("home").child(&home.page).build());
-        // below albums and playlists too
+        let side = adw::ToolbarView::new();
+        side.add_top_bar(&side_bar);
+        side.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&home.sidebar).build()));
+        let split = adw::NavigationSplitView::builder().min_sidebar_width(190.0).max_sidebar_width(230.0).show_content(true)
+            .sidebar(&adw::NavigationPage::builder().title("Media").tag("sidebar").child(&side).build())
+            .content(&adw::NavigationPage::builder().title("Media").tag("content").child(&nav).build()).build();
+        // below all of it
         let centre = adw::ToolbarView::new();
-        centre.set_content(Some(&nav));
+        centre.set_content(Some(&split));
         centre.add_bottom_bar(&mini);
 
         let pages = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).build();
@@ -160,18 +169,15 @@ impl Window {
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&pages));
         let window = adw::ApplicationWindow::builder().application(app).title("Media").width_request(360).height_request(294).content(&toasts).build();
-        window.set_default_size(settings.int("width", 1040), settings.int("height", 700));
-        // tabs below on a narrow window
-        let below = adw::ViewSwitcherBar::builder().stack(&home.stack).build();
-        home.page.add_bottom_bar(&below);
-        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(adw::BreakpointConditionLengthType::MaxWidth, 620.0, adw::LengthUnit::Sp));
-        narrow.add_setter(&below, "reveal", Some(&true.to_value()));
-        narrow.add_setter(&home.header, "title-widget", Some(&adw::WindowTitle::new("Media", "").to_value()));
+        window.set_default_size(settings.int("width", 1140), settings.int("height", 700));
+        // one of the two at a time on a narrow window
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(adw::BreakpointConditionLengthType::MaxWidth, 700.0, adw::LengthUnit::Sp));
+        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&player.page, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&home.filters.bar, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
         window.add_breakpoint(narrow);
 
-        let w = Rc::new(Window { window, pages, home, player, viewer, nav, collection: RefCell::default(), channels: RefCell::default(), toasts, mini, mini_title, settings: RefCell::new(settings), fitted: Cell::new(false), sizes: Cell::new(None), had: Cell::new(false), awake: Cell::new(0), watch: RefCell::default() });
+        let w = Rc::new(Window { window, pages, home, player, viewer, split, nav, collection: RefCell::default(), channels: RefCell::default(), toasts, mini, mini_title, settings: RefCell::new(settings), fitted: Cell::new(false), sizes: Cell::new(None), had: Cell::new(false), awake: Cell::new(0), watch: RefCell::default() });
         slot.replace(Rc::downgrade(&w));
         w.actions(app);
         w.wire(app);
@@ -185,6 +191,14 @@ impl Window {
         mini_stop.connect_clicked(move |_| {
             if let Some(w) = me.upgrade() {
                 w.player.stop();
+            }
+        });
+        // also when it is the page that is there already
+        let me = Rc::downgrade(&w);
+        w.home.sidebar.connect_row_activated(move |_, _| {
+            if let Some(w) = me.upgrade() {
+                w.nav.pop_to_tag("home");
+                w.split.set_show_content(true);
             }
         });
         w.home.refresh();
@@ -452,6 +466,14 @@ impl Window {
             w.home.refresh();
         });
         add("settings", &["<Ctrl>comma"], |w| w.show_settings(&format!("app/{APP_ID}")));
+        add("find", &["<Ctrl>f"], |w| {
+            if w.at_home() {
+                w.nav.pop_to_tag("home");
+                w.split.set_show_content(true);
+                w.home.go(Spot::Search);
+                w.home.search.grab_focus();
+            }
+        });
         add("accounts", &[], |w| w.show_settings("accounts"));
         add("close", &["<Ctrl>w", "<Ctrl>q"], |w| w.window.close());
     }

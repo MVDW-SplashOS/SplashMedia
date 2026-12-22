@@ -63,6 +63,8 @@ pub struct Player {
     pub cover: gtk::Picture,
     backdrop: gtk::Picture,
     note: gtk::Image,
+    /// over the last picture of the video before, until there is a new one
+    pub curtain: gtk::Picture,
     music_title: gtk::Label,
     music_artist: gtk::Label,
     /// whose cover it is
@@ -89,6 +91,8 @@ pub struct Player {
     looking: RefCell<Option<web::Job>>,
     /// stopped by us: not an error to show
     quiet: Cell<bool>,
+    /// something is about to open: what mpv says is about the one before
+    loading: Cell<bool>,
     syncing: Cell<bool>,
     timer: RefCell<Option<glib::SourceId>>,
     pointer: Cell<(f64, f64)>,
@@ -232,6 +236,8 @@ impl Player {
         let controls = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).reveal_child(true).child(&clamp).valign(gtk::Align::End).build();
 
         let over = gtk::Overlay::builder().child(&area).css_classes(["picture"]).build();
+        let curtain = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).can_target(false).css_classes(["curtain"]).build();
+        over.add_overlay(&curtain);
         over.add_overlay(&music);
         over.add_overlay(&busy);
         over.add_overlay(&controls);
@@ -254,8 +260,8 @@ impl Player {
         let actions = gio::SimpleActionGroup::new();
         page.insert_action_group("player", Some(&actions));
         let p = Rc::new(Player {
-            mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
-            chapters, chapters_button, names: RefCell::default(), marks, extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
+            mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, curtain, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
+            chapters, chapters_button, names: RefCell::default(), marks, extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), loading: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
         });
         p.history.enabled.set(p.prefs.borrow().resume);
         p.make_actions();
@@ -420,11 +426,17 @@ impl Player {
         match e {
             Event::Load(id) => self.load(id),
             Event::Loaded => {
+                self.loading.set(false);
                 self.busy.set_visible(false);
+                // mpv does not tell what is the same as for the one before
+                for name in ["duration", "chapter-list"] {
+                    self.property(name, self.mpv.get(name));
+                }
                 self.add_extras();
             }
             Event::Restart => {
                 self.busy.set_visible(false);
+                self.curtain.set_visible(false);
                 if let Some(f) = &*self.seeked.borrow() {
                     f(self.position.get());
                 }
@@ -446,6 +458,7 @@ impl Player {
         let path = self.mpv.get("path").as_str().unwrap_or("").to_string();
         let address = uri(&path);
         let (title, picture) = self.known.borrow().get(&address).cloned().unwrap_or_else(|| (name(&address), String::new()));
+        self.loading.set(true);
         self.position.set(0.0);
         self.quiet.set(false);
         self.extras.take();
@@ -454,6 +467,7 @@ impl Player {
             self.mpv.set("file-local-options/start", &format!("{:.1}", (at - 3.0).max(0.0)));
         }
         self.busy.set_visible(true);
+        self.draw_curtain(&address, &picture);
         {
             let n = &mut *self.now.borrow_mut();
             // mpv only tells when it changes
@@ -461,6 +475,9 @@ impl Player {
             *n = Now { uri: address.clone(), title: title.clone(), picture, playing, first: n.first, last: n.last, ..Default::default() };
         }
         self.tell();
+        // nothing of the one before in the seek bar
+        self.property("chapter-list", Value::Null);
+        self.property("duration", Value::Null);
         if !web::is_page(&address) {
             return self.mpv.go_on(id);
         }
@@ -506,6 +523,23 @@ impl Player {
         self.looking.replace(Some(p));
     }
 
+    /// Covers what mpv showed last; with the picture of what comes, if it has one.
+    fn draw_curtain(self: &Rc<Self>, address: &str, picture: &str) {
+        self.curtain.set_paintable(gdk::Paintable::NONE);
+        self.curtain.set_visible(true);
+        if picture.is_empty() {
+            return;
+        }
+        let (me, address, picture) = (Rc::downgrade(self), address.to_string(), picture.to_string());
+        glib::spawn_future_local(async move {
+            let found = gio::spawn_blocking(move || gio::File::for_uri(&picture).path().or_else(|| library::download(&picture))).await.ok().flatten();
+            let Some(p) = me.upgrade().filter(|p| p.now.borrow().uri == address) else { return };
+            if let Some(t) = found.and_then(|f| gdk::Texture::from_filename(f).ok()) {
+                p.curtain.set_paintable(Some(&t));
+            }
+        });
+    }
+
     /// Subtitles somebody can read: Settings', then the system's.
     fn languages(&self) -> Vec<String> {
         let chosen = self.prefs.borrow().subtitle_language.clone();
@@ -548,7 +582,7 @@ impl Player {
         self.syncing.set(true);
         match name {
             "time-pos" => {
-                if let Some(at) = v.as_f64() {
+                if let Some(at) = v.as_f64().filter(|_| !self.loading.get()) {
                     let before = self.position.replace(at);
                     if (before * 4.0).floor() != (at * 4.0).floor() {
                         self.show_time();
@@ -572,6 +606,7 @@ impl Player {
             "idle-active" if v == Value::Bool(true) => {
                 self.now.replace(Now::default());
                 self.cover_of.take();
+                self.draw_curtain("", "");
                 self.music.set_visible(false);
                 self.position.set(0.0);
                 self.busy.set_visible(false);

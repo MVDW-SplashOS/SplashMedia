@@ -3,6 +3,7 @@
 .controls { padding: 6px 12px 8px 12px; border-radius: 24px; color: white; background-color: rgb(10 16 32 / 0.66); }
 .controls scale { padding-top: 6px; padding-bottom: 6px; }
 .controls button.play { min-width: 34px; min-height: 34px; -gtk-icon-size: 22px; }
+.curtain { background: black; }
 .picture headerbar { background: linear-gradient(to bottom, rgb(0 0 0 / 0.6), transparent); color: white; box-shadow: none; }
 
 .cover { border-radius: 12px; background-color: color-mix(in srgb, currentColor 8%, transparent); }
@@ -28,3 +29,5 @@ gridview.cards > child { padding: 8px; border-radius: 18px; }
 .now-playing .art { border-radius: 18px; box-shadow: 0 12px 40px rgb(0 0 0 / 0.5); background: rgb(255 255 255 / 0.08); }
 .track-art { border-radius: 14px; }
 .cover.small { border-radius: 6px; }
+/* above a group in the sidebar */
+.section { padding: 18px 12px 6px 12px; font-size: 0.9em; }

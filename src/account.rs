@@ -255,8 +255,41 @@ fn config(html: &str, key: &str) -> Option<Value> {
 }
 
 /// Reads a feed.
-pub fn read(feed: Feed) -> Result<Vec<Video>, String> {
-    with(|s| Ok(videos(&s.page(feed.url())?.1)))
+pub fn read(feed: Feed) -> Result<(Vec<Video>, Option<Next>), String> {
+    with(|s| {
+        let (html, data) = s.page(feed.url())?;
+        Ok((videos(&data), page(&data, "browse").more.map(|n| Next { page: Some(asking(&html).into()), ..n })))
+    })
+}
+
+/// The channels the user is subscribed to.
+pub fn channels() -> Result<(Vec<Found>, Option<Next>), String> {
+    with(|s| {
+        let (html, data) = s.page(&format!("{SITE}/feed/channels"))?;
+        let p = page(&data, "browse");
+        Ok((subscribed(p.items), p.more.map(|n| Next { page: Some(asking(&html).into()), ..n })))
+    })
+}
+
+fn subscribed(all: Vec<Found>) -> Vec<Found> {
+    all.into_iter().filter(|f| matches!(f, Found::Channel(_))).collect()
+}
+
+/// The next part of a feed, or of the channels.
+pub fn more(asking: &std::sync::Arc<str>, next: &Next) -> Result<Page, String> {
+    with(|s| {
+        let answer = s.call(asking, next.method, json!({ "continuation": next.token }))?;
+        let mut found = Vec::new();
+        // (Shorts are left out, as on the first part)
+        collect(&answer["onResponseReceivedActions"], &mut found);
+        let p = page(&answer, "browse");
+        Ok(Page { items: found.into_iter().map(Found::Video).chain(subscribed(p.items)).collect(), more: p.more.map(|n| Next { page: Some(asking.clone()), ..n }) })
+    })
+}
+
+/// Of a page only what `Session::call` looks at.
+fn asking(html: &str) -> String {
+    ["INNERTUBE_CLIENT_VERSION", "DATASYNC_ID", "DELEGATED_SESSION_ID", "USER_SESSION_ID", "SESSION_INDEX"].iter().filter_map(|k| Some(format!("\"{k}\":{},", config(html, k)?))).collect()
 }
 
 /// The user's playlists, and those they keep of others.

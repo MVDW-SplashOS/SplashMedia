@@ -38,8 +38,10 @@ pub struct Page {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Next {
-    method: &'static str,
-    token: String,
+    pub method: &'static str,
+    pub token: String,
+    /// of the account: what its page said about how to ask
+    pub page: Option<std::sync::Arc<str>>,
 }
 
 /// What to look for; 0 is everything, the numbers are YouTube's.
@@ -146,6 +148,9 @@ pub fn search(words: &str, filter: Filter) -> Result<Page, String> {
 }
 
 pub fn more(next: &Next) -> Result<Page, String> {
+    if let Some(p) = &next.page {
+        return crate::account::more(p, next);
+    }
     Ok(page(&ask(next.method, json!({ "continuation": next.token }))?, next.method))
 }
 
@@ -199,7 +204,7 @@ fn a_channel(id: &str, tab: Tab, data: &Value) -> Channel {
     Channel { who, tabs, page: if here { page(data, "browse") } else { Page::default() } }
 }
 
-fn page(data: &Value, method: &'static str) -> Page {
+pub fn page(data: &Value, method: &'static str) -> Page {
     let mut p = Page::default();
     for (k, v) in data.as_object().into_iter().flatten().filter(|(k, _)| *k == "contents" || k.starts_with("onResponseReceived")) {
         let _ = k;
@@ -207,7 +212,7 @@ fn page(data: &Value, method: &'static str) -> Page {
         for name in ["continuationItemRenderer", "continuationItemViewModel"] {
             find(v, name, &mut |c| {
                 if let Some(t) = first(c, "token").and_then(|t| t.as_str().map(String::from)) {
-                    p.more = Some(Next { method, token: t });
+                    p.more = Some(Next { method, token: t, page: None });
                 }
             });
         }
@@ -481,7 +486,7 @@ mod tests {
             {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "T"}}}}]}}}},
             "header": {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "NO"}}}}});
         let p = page(&v, "search");
-        assert_eq!(p.more, Some(Next { method: "search", token: "T".into() }));
+        assert_eq!(p.more, Some(Next { method: "search", token: "T".into(), page: None }));
         let [Found::Channel(c), Found::Video(v), Found::Playlist(l, by)] = p.items.as_slice() else { panic!("{:?}", p.items) };
         assert_eq!((c.about.as_str(), c.picture.as_str()), ("1.2M subscribers", "https://yt3/a"));
         assert_eq!((v.about.as_str(), v.channel_id.as_str(), v.avatar.as_str(), v.duration), ("2.5M views · 1 year ago", "UCabc", "https://yt3/v", 61.0));

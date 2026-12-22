@@ -14,10 +14,15 @@ path = "src/lib.rs"
 name = "splash-media"
 path = "src/main.rs"
 
-# GTK must own the main thread: the GUI tests bring their own main()
+# GTK must own the main thread: these tests bring their own main()
 [[test]]
 name = "gui"
 path = "tests/gui.rs"
+harness = false
+
+[[test]]
+name = "online"
+path = "tests/online.rs"
 harness = false
 
 [dependencies]

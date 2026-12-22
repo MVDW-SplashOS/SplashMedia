@@ -1,7 +1,7 @@
 //! The page of a YouTube channel: its videos, playlists, and searching in it.
 
 use crate::gui::Window;
-use crate::home::{parts, show_avatar, Card, Endless};
+use crate::home::{parts, show_avatar, Card, Endless, EDGE};
 use crate::youtube::{self, Tab, Who};
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -31,7 +31,7 @@ impl Channel {
         let words = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).valign(gtk::Align::Center).hexpand(true).build();
         words.append(&name);
         words.append(&about);
-        let top = gtk::Box::builder().spacing(18).margin_top(12).margin_bottom(6).margin_start(24).margin_end(24).build();
+        let top = gtk::Box::builder().spacing(18).margin_top(12).margin_bottom(6).margin_start(EDGE).margin_end(EDGE).build();
         top.append(&avatar);
         top.append(&words);
         let (choose, tabs) = parts(&Tab::ALL.map(Tab::title));

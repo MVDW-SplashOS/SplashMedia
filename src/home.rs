@@ -17,7 +17,22 @@ use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// A card is at least this wide; the room that is left is shared among them.
 const WIDTH: i32 = 220;
+/// Around a card, and at the sides of the page (style.css has the same).
+const PADDING: i32 = 8;
+const SIDE: i32 = 12;
+/// Where cards, headings and the large card start.
+pub const EDGE: i32 = SIDE + PADDING;
+const COLUMNS: i32 = 16;
+
+/// How wide a card is on a page: as GtkGridView shares it out, so that Home's
+/// rows have the same cards as the grids.
+fn card_width(page: i32) -> i32 {
+    let room = page - 2 * SIDE;
+    let n = (room / (WIDTH + 2 * PADDING)).clamp(1, COLUMNS);
+    (room / n - 2 * PADDING).max(WIDTH)
+}
 /// Cards in a row of the start page.
 const ROW: usize = 12;
 /// How long YouTube's pages are good for.
@@ -164,10 +179,17 @@ mod imp {
     use gtk::subclass::prelude::*;
     use gtk::{glib, Orientation};
 
-    /// As wide as it is told, and then as high as what is in it needs. Labels
-    /// that wrap do not know that by themselves in a row that scrolls.
+    /// At least as wide as it is told, and as high as what is in it needs for
+    /// its width (labels that wrap do not know that by themselves in a row
+    /// that scrolls), or as its shape says.
     #[derive(Default)]
-    pub struct Narrow(pub std::cell::Cell<i32>);
+    pub struct Narrow {
+        pub width: std::cell::Cell<i32>,
+        /// width : height, for a picture
+        pub shape: std::cell::Cell<Option<f64>>,
+        /// not wider either: in a row
+        pub fixed: std::cell::Cell<bool>,
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for Narrow {
@@ -183,11 +205,16 @@ mod imp {
             gtk::SizeRequestMode::HeightForWidth
         }
 
-        fn measure(&self, w: &gtk::Widget, o: Orientation, _: i32) -> (i32, i32, i32, i32) {
-            let width = self.0.get();
+        fn measure(&self, w: &gtk::Widget, o: Orientation, other: i32) -> (i32, i32, i32, i32) {
+            let width = self.width.get();
+            let wide = if other > 0 && !self.fixed.get() { other.max(width) } else { width };
+            if let (Orientation::Vertical, Some(s)) = (o, self.shape.get()) {
+                let h = (wide as f64 / s).round() as i32;
+                return (h, h, -1, -1);
+            }
             match (o, w.first_child()) {
                 (Orientation::Vertical, Some(c)) => {
-                    let (least, natural, ..) = c.measure(o, width);
+                    let (least, natural, ..) = c.measure(o, wide);
                     (least, natural, -1, -1)
                 }
                 (Orientation::Horizontal, _) => (width, width, -1, -1),
@@ -205,6 +232,20 @@ mod imp {
 
 glib::wrapper! {
     pub struct Narrow(ObjectSubclass<imp::Narrow>) @extends gtk::LayoutManager;
+}
+
+impl Narrow {
+    fn set(&self, width: i32, shape: Option<f64>, fixed: bool) {
+        self.imp().width.set(width);
+        self.imp().fixed.set(fixed);
+        self.imp().shape.set(shape);
+        self.layout_changed();
+    }
+}
+
+/// An album among videos is as high as they are.
+fn row_width(card: i32, square: bool) -> i32 {
+    if square { card * 9 / 16 } else { card }
 }
 
 /// YouTube's sign, as the other symbols: a triangle in a screen.
@@ -249,21 +290,113 @@ pub fn parts(titles: &[&str]) -> (gtk::Box, Vec<gtk::ToggleButton>) {
     (all, buttons)
 }
 
-/// Recommended, Subscriptions, Playlists.
-const FEEDS: usize = 3;
+/// Recommended, Subscriptions, Channels, Playlists.
+const FEEDS: usize = 4;
+
+/// The pages of the media centre, in the order of the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    Home,
+    Search,
+    Recommended,
+    Subscriptions,
+    Channels,
+    OnlineLists,
+    Videos,
+    Music,
+    Pictures,
+    Lists,
+}
+
+impl Spot {
+    pub const ALL: [Spot; 10] = [Spot::Home, Spot::Search, Spot::Recommended, Spot::Subscriptions, Spot::Channels, Spot::OnlineLists, Spot::Videos, Spot::Music, Spot::Pictures, Spot::Lists];
+
+    /// Title, icon, and the page of the stack.
+    fn about(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Spot::Home => ("Home", "go-home-symbolic", "home"),
+            Spot::Search => ("Search", "system-search-symbolic", "search"),
+            Spot::Recommended => ("Recommended", "starred-symbolic", "feed"),
+            Spot::Subscriptions => ("Subscriptions", "document-open-recent-symbolic", "feed"),
+            Spot::Channels => ("Channels", "system-users-symbolic", "feed"),
+            Spot::OnlineLists => ("Playlists", "view-list-symbolic", "feed"),
+            Spot::Videos => ("Videos", "video-x-generic-symbolic", "videos"),
+            Spot::Music => ("Music", "audio-x-generic-symbolic", "music"),
+            Spot::Pictures => ("Pictures", "image-x-generic-symbolic", "pictures"),
+            Spot::Lists => ("Playlists", "view-list-symbolic", "playlists"),
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        self.about().0
+    }
+
+    /// Which of the account's pages it is.
+    fn feed(self) -> Option<usize> {
+        [Spot::Recommended, Spot::Subscriptions, Spot::Channels, Spot::OnlineLists].iter().position(|s| *s == self)
+    }
+
+    fn section(self) -> Option<&'static str> {
+        match self {
+            Spot::Home => None,
+            _ if self.feed().is_some() || self == Spot::Search => Some("Online"),
+            _ => Some("Gallery"),
+        }
+    }
+}
+
+/// The page of a list from the internet: waiting, the list, or what went wrong.
+pub struct Pane {
+    pub pages: gtk::Stack,
+    pub list: Rc<Endless>,
+    status: adw::StatusPage,
+    accounts: gtk::Button,
+}
+
+impl Pane {
+    fn new(pictures: &Rc<Pictures>, hands: &Rc<Hands>) -> Pane {
+        let list = Endless::new(pictures, hands);
+        let accounts = gtk::Button::builder().label("_Accounts…").use_underline(true).action_name("win.accounts").halign(gtk::Align::Center).css_classes(["pill"]).build();
+        let status = status("system-search-symbolic", "", "");
+        status.set_child(Some(&accounts));
+        let pages = gtk::Stack::builder().vexpand(true).build();
+        pages.add_named(&status, Some("status"));
+        pages.add_named(&gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).halign(gtk::Align::Center).valign(gtk::Align::Center).build(), Some("busy"));
+        pages.add_named(&list.view, Some("grid"));
+        Pane { pages, list, status, accounts }
+    }
+
+    fn say(&self, title: &str, text: &str, accounts: bool) {
+        self.status.set_title(title);
+        self.status.set_description(Some(&glib::markup_escape_text(text)));
+        self.accounts.set_visible(accounts);
+        self.pages.set_visible_child_name("status");
+    }
+
+    /// "status", "busy" or "grid"
+    pub fn shows(&self) -> String {
+        self.pages.visible_child_name().unwrap_or_default().into()
+    }
+}
 
 const NO_ACCOUNT: &str = "Find videos, channels and playlists. Sign in to Google in Settings to see your recommendations, subscriptions and playlists here; signing in on youtube.com in your default browser works too.";
 
 pub struct Home {
     pub page: adw::ToolbarView,
-    pub header: adw::HeaderBar,
-    pub stack: adw::ViewStack,
+    /// the title, or on Search what to search for
+    titles: gtk::Stack,
+    title: adw::WindowTitle,
+    pub stack: gtk::Stack,
+    pub sidebar: gtk::ListBox,
+    pub spot: Cell<Spot>,
     pub videos: gio::ListStore,
     pub music: gio::ListStore,
     pub images: gio::ListStore,
     pub lists: gio::ListStore,
-    pub found: gio::ListStore,
-    results: Rc<Endless>,
+    /// what a search found
+    pub results: Pane,
+    /// a page of the account
+    pub feed: Pane,
     pub filters: Filters,
     /// the search that is shown
     asked: RefCell<String>,
@@ -271,26 +404,23 @@ pub struct Home {
     shown: RefCell<Vec<(&'static str, Vec<Card>)>>,
     pub search: gtk::SearchEntry,
     pub start: gtk::Box,
-    pub web_pages: gtk::Stack,
-    /// Videos, Music, Pictures, Playlists
-    pub gallery: gtk::Stack,
-    pub gallery_buttons: Vec<gtk::ToggleButton>,
     pub store: Store,
     /// signed in to YouTube
     pub signed_in: Cell<bool>,
     /// where playlists can be made
     new_list: gtk::Button,
-    /// Recommended, Subscriptions, Playlists: only when signed in
-    pub feeds: gtk::Box,
-    pub feed_buttons: Vec<gtk::ToggleButton>,
     feed_cards: RefCell<[Vec<Card>; FEEDS]>,
+    /// where their next parts are
+    feed_next: RefCell<[Option<Next>; FEEDS]>,
     feed_error: RefCell<Option<String>>,
     feeds_read: Cell<Option<Instant>>,
     feeds_busy: Cell<bool>,
-    accounts: gtk::Button,
     start_pages: gtk::Stack,
+    /// what changes with the width of the start page
+    fits: RefCell<Vec<([Narrow; 2], bool)>>,
+    hero_box: RefCell<Option<gtk::Box>>,
+    wide: Cell<i32>,
     pages: Vec<(gtk::Stack, gio::ListStore)>,
-    web_status: adw::StatusPage,
     history: Rc<History>,
     ask: Ask,
     asking: RefCell<Option<web::Job>>,
@@ -305,6 +435,7 @@ pub struct Home {
 struct CardView {
     root: gtk::Box,
     size: Narrow,
+    shape: Narrow,
     avatar: adw::Avatar,
     about: gtk::Label,
     picture: gtk::Picture,
@@ -325,7 +456,9 @@ impl CardView {
         let length = gtk::Label::builder().css_classes(["length", "numeric", "caption"]).halign(gtk::Align::End).valign(gtk::Align::End).build();
         let progress = gtk::ProgressBar::builder().valign(gtk::Align::End).css_classes(["watched"]).build();
         // the picture lies over an empty box: its own size does not count
-        let frame = gtk::Overlay::builder().child(&gtk::Box::new(gtk::Orientation::Horizontal, 0)).css_classes(["cover"]).overflow(gtk::Overflow::Hidden).halign(gtk::Align::Center).build();
+        let (base, shape) = (gtk::Box::new(gtk::Orientation::Horizontal, 0), glib::Object::new::<Narrow>());
+        base.set_layout_manager(Some(shape.clone()));
+        let frame = gtk::Overlay::builder().child(&base).css_classes(["cover"]).overflow(gtk::Overflow::Hidden).build();
         for w in [icon.upcast_ref::<gtk::Widget>(), picture.upcast_ref(), length.upcast_ref(), progress.upcast_ref()] {
             frame.add_overlay(w);
         }
@@ -343,10 +476,10 @@ impl CardView {
         all.append(&frame);
         all.append(&below);
         let size: Narrow = glib::Object::new();
-        let root = gtk::Box::builder().css_classes(["media-card"]).valign(gtk::Align::Start).halign(gtk::Align::Center).hexpand(false).build();
+        let root = gtk::Box::builder().css_classes(["media-card"]).valign(gtk::Align::Start).build();
         root.set_layout_manager(Some(size.clone()));
         root.append(&all);
-        let v = Rc::new(CardView { root, size, avatar, about, picture, icon, frame, length, progress, title, subtitle, waiting: RefCell::default(), card: RefCell::default() });
+        let v = Rc::new(CardView { root, size, shape, avatar, about, picture, icon, frame, length, progress, title, subtitle, waiting: RefCell::default(), card: RefCell::default() });
         let menu = {
             let (me, hands) = (Rc::downgrade(&v), hands.clone());
             move |x, y| {
@@ -387,21 +520,21 @@ impl CardView {
         v
     }
 
-    /// `row`: as high as the others in a row.
-    fn fill(self: &Rc<Self>, c: &Card, pictures: &Pictures, row: bool) {
+    /// `row`: how wide the cards of a row are, which all are as high.
+    fn fill(self: &Rc<Self>, c: &Card, pictures: &Pictures, row: Option<i32>) {
         self.card.replace(Some(c.clone()));
         let channel = matches!(c.what, What::Channel(_));
-        let (w, h) = match c.square {
-            true if row => (WIDTH * 9 / 16, WIDTH * 9 / 16),
-            true => (170, 170),
-            false if channel => (124, 124),
-            false if c.what == What::Picture && !row => (WIDTH, WIDTH * 3 / 4),
-            false => (WIDTH, WIDTH * 9 / 16),
+        let shape = match c.square {
+            true => 1.0,
+            false if channel => 1.0,
+            false if c.what == What::Picture && row.is_none() => 4.0 / 3.0,
+            false => 16.0 / 9.0,
         };
-        self.frame.set_size_request(w, h);
         // (a channel is round, with room for its name)
-        self.size.imp().0.set(if channel { WIDTH } else { w });
-        self.size.layout_changed();
+        let wide = row.map(|w| row_width(w, c.square));
+        self.shape.set(if channel { 124 } else { wide.unwrap_or(0) }, Some(shape), channel || row.is_some());
+        self.frame.set_halign(if channel { gtk::Align::Center } else { gtk::Align::Fill });
+        self.size.set(wide.unwrap_or(if c.square { 170 } else { WIDTH }), None, row.is_some());
         if channel { self.frame.add_css_class("round") } else { self.frame.remove_css_class("round") }
         for l in [&self.title, &self.subtitle, &self.about] {
             l.set_xalign(if channel { 0.5 } else { 0.0 });
@@ -605,17 +738,29 @@ impl Endless {
         // a short page: at its end at once
         let me = Rc::downgrade(&e);
         a.connect_changed(move |_| {
-            let me = me.clone();
-            glib::idle_add_local_once(move || {
-                if let Some(e) = me.upgrade() {
-                    e.look();
-                }
-            });
+            if let Some(e) = me.upgrade() {
+                e.look_soon();
+            }
+        });
+        let me = Rc::downgrade(&e);
+        e.scroller.connect_map(move |_| {
+            if let Some(e) = me.upgrade() {
+                e.look_soon();
+            }
         });
         e
     }
 
-    pub fn show(&self, cards: Vec<Card>, next: Option<Next>) {
+    fn look_soon(self: &Rc<Self>) {
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            if let Some(e) = me.upgrade() {
+                e.look();
+            }
+        });
+    }
+
+    pub fn show(self: &Rc<Self>, cards: Vec<Card>, next: Option<Next>) {
         self.turn.set(self.turn.get() + 1);
         self.busy.set_visible(false);
         self.next.replace(next);
@@ -623,6 +768,8 @@ impl Endless {
         let all: Vec<_> = cards.into_iter().map(|c| self.card(c)).collect();
         self.store.splice(0, self.store.n_items(), &all);
         self.scroller.vadjustment().set_value(0.0);
+        // as long as the one before: GTK has nothing to tell
+        self.look_soon();
     }
 
     fn card(&self, c: Card) -> glib::BoxedAnyObject {
@@ -719,29 +866,27 @@ impl Home {
     pub fn new(history: Rc<History>, ask: Ask, hands: Hands) -> Rc<Home> {
         let hands = Rc::new(hands);
         let pictures = Rc::new(Pictures::new());
-        let stack = adw::ViewStack::new();
+        let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).build();
         let store = gio::ListStore::new::<glib::BoxedAnyObject>;
         let (videos, music, images, lists) = (store(), store(), store(), store());
-        let results = Endless::new(&pictures, &hands);
-        let found = results.store.clone();
+        let (results, feed) = (Pane::new(&pictures, &hands), Pane::new(&pictures, &hands));
         let filters = Filters::new();
 
         // the start page
         let start = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).margin_top(18).margin_bottom(24).build();
         let start_pages = gtk::Stack::new();
-        let nothing = status("video-x-generic-symbolic", "Nothing Here Yet", "What you watch, listen to and look at shows up here. Start in Gallery or Online, or drop a file here.");
+        let nothing = status("video-x-generic-symbolic", "Nothing Here Yet", "What you watch, listen to and look at shows up here. Search for something, look in the gallery, or drop a file here.");
         let open = gtk::Button::builder().label("_Open a File…").use_underline(true).action_name("win.open").halign(gtk::Align::Center).css_classes(["pill", "suggested-action"]).build();
         nothing.set_child(Some(&open));
         start_pages.add_named(&nothing, Some("empty"));
-        start_pages.add_named(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&start).build(), Some("rows"));
-        stack.add_titled_with_icon(&start_pages, Some("home"), "Home", "go-home-symbolic");
+        let start_scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&start).build();
+        start_pages.add_named(&start_scroller, Some("rows"));
+        stack.add_named(&start_pages, Some("home"));
 
         // the gallery
         let mut pages = Vec::new();
-        let gallery = gtk::Stack::builder().vexpand(true).build();
         let kinds = [("videos", "Videos", "video-x-generic-symbolic", &videos, "What is in your Videos folder shows up here."), ("music", "Music", "audio-x-generic-symbolic", &music, "What is in your Music folder shows up here, a card for each folder."), ("pictures", "Pictures", "image-x-generic-symbolic", &images, "What is in your Pictures folder shows up here."), ("playlists", "Playlists", "view-list-symbolic", &lists, "Put videos and music together, from this computer and from YouTube.")];
-        let (choose, gallery_buttons) = parts(&kinds.map(|k| k.1));
-        for ((name, title, icon, store, text), b) in kinds.into_iter().zip(&gallery_buttons) {
+        for (name, title, icon, store, text) in kinds {
             let s = gtk::Stack::new();
             let empty = status(icon, &format!("No {title}"), text);
             if name == "playlists" {
@@ -749,52 +894,61 @@ impl Home {
             }
             s.add_named(&empty, Some("empty"));
             s.add_named(&grid(store, &pictures, &hands), Some("grid"));
-            gallery.add_named(&s, Some(name));
+            stack.add_named(&s, Some(name));
             pages.push((s, store.clone()));
-            b.set_group(gallery_buttons.first().filter(|f| *f != b));
-            let g = gallery.downgrade();
-            b.connect_toggled(move |b| {
-                if let Some(g) = g.upgrade().filter(|_| b.is_active()) {
-                    g.set_visible_child_name(name);
-                }
-            });
         }
-        gallery_buttons[0].set_active(true);
-        let local_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        local_page.append(&choose);
-        local_page.append(&gallery);
 
         // YouTube
-        let search = gtk::SearchEntry::builder().placeholder_text("Search YouTube").hexpand(true).build();
-        let web_status = status("system-search-symbolic", "Search YouTube", NO_ACCOUNT);
-        let accounts = gtk::Button::builder().label("_Accounts…").use_underline(true).action_name("win.accounts").halign(gtk::Align::Center).css_classes(["pill"]).build();
-        web_status.set_child(Some(&accounts));
-        let web_pages = gtk::Stack::builder().vexpand(true).build();
-        web_pages.add_named(&web_status, Some("status"));
-        web_pages.add_named(&gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).halign(gtk::Align::Center).valign(gtk::Align::Center).build(), Some("busy"));
-        web_pages.add_named(&results.view, Some("grid"));
+        results.say("Search YouTube", NO_ACCOUNT, true);
         let web = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        web.append(&adw::Clamp::builder().maximum_size(500).child(&search).margin_top(12).margin_bottom(6).margin_start(12).margin_end(12).build());
-        let (feeds, feed_buttons) = parts(&[Feed::Recommended.title(), Feed::Subscriptions.title(), "Playlists"]);
-        feeds.set_visible(false);
-        web.append(&feeds);
         web.append(&filters.bar);
-        web.append(&web_pages);
-        stack.add_titled_with_icon(&web, Some("online"), "Online", "web-browser-symbolic");
-        stack.add_titled_with_icon(&local_page, Some("gallery"), "Gallery", "folder-pictures-symbolic");
+        web.append(&results.pages);
+        stack.add_named(&web, Some("search"));
+        stack.add_named(&feed.pages, Some("feed"));
 
-        let header = adw::HeaderBar::builder().title_widget(&adw::ViewSwitcher::builder().stack(&stack).policy(adw::ViewSwitcherPolicy::Wide).build()).build();
+        let search = gtk::SearchEntry::builder().placeholder_text("Search YouTube").hexpand(true).build();
+        let title = adw::WindowTitle::new("Home", "");
+        let titles = gtk::Stack::builder().hhomogeneous(false).build();
+        titles.add_named(&title, Some("title"));
+        titles.add_named(&adw::Clamp::builder().maximum_size(460).child(&search).build(), Some("search"));
+        let header = adw::HeaderBar::builder().title_widget(&titles).build();
         let new_list = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("New Playlist").action_name("win.new-playlist").visible(false).build();
         header.pack_start(&new_list);
+
+        let sidebar = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).selection_mode(gtk::SelectionMode::Browse).build();
+        for s in Spot::ALL {
+            let row = gtk::Box::builder().spacing(12).build();
+            row.append(&gtk::Image::from_icon_name(s.about().1));
+            row.append(&gtk::Label::builder().label(s.title()).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build());
+            // the account's pages come with the account
+            sidebar.append(&gtk::ListBoxRow::builder().child(&row).visible(s.feed().is_none()).build());
+        }
+        sidebar.set_header_func(|row, before| {
+            let of = |r: &gtk::ListBoxRow| Spot::ALL[r.index() as usize].section();
+            let new = of(row).filter(|s| before.and_then(of) != Some(s));
+            row.set_header(new.map(|s| gtk::Label::builder().label(s).xalign(0.0).css_classes(["heading", "dim-label", "section"]).build()).as_ref());
+        });
+
         let page = adw::ToolbarView::new();
         page.add_top_bar(&header);
         page.set_content(Some(&stack));
 
         let dir = |d, name: &str| glib::user_special_dir(d).unwrap_or_else(|| glib::home_dir().join(name));
         let h = Rc::new(Home {
-            store: Store(dir(glib::UserDirectory::Music, "Music").join("Playlists")), signed_in: Cell::new(false), new_list, gallery, gallery_buttons, images, lists, results, filters, asked: RefCell::default(), shown: RefCell::default(),
-            page, header, stack, videos, music, found, search, start, web_pages, feeds, feed_buttons, feed_cards: RefCell::default(), feed_error: RefCell::default(), feeds_read: Cell::new(None), feeds_busy: Cell::new(false), accounts, start_pages, pages, web_status, history, ask, asking: RefCell::default(), turn: Cell::new(0), scanning: Cell::new(false), hands, pictures,
+            store: Store(dir(glib::UserDirectory::Music, "Music").join("Playlists")), signed_in: Cell::new(false), new_list, images, lists, results, feed, filters, asked: RefCell::default(), shown: RefCell::default(),
+            page, titles, title, stack, sidebar, spot: Cell::new(Spot::Home), videos, music, search, start, feed_cards: RefCell::default(), feed_next: RefCell::default(), feed_error: RefCell::default(), feeds_read: Cell::new(None), feeds_busy: Cell::new(false), start_pages, fits: RefCell::default(), hero_box: RefCell::default(), wide: Cell::new(0), pages, history, ask, asking: RefCell::default(), turn: Cell::new(0), scanning: Cell::new(false), hands, pictures,
             dirs: (dir(glib::UserDirectory::Videos, "Videos"), dir(glib::UserDirectory::Music, "Music"), dir(glib::UserDirectory::Pictures, "Pictures")),
+        });
+        let me = Rc::downgrade(&h);
+        start_scroller.hadjustment().connect_page_size_notify(move |a| {
+            let (me, w) = (me.clone(), a.page_size() as i32);
+            // not while GTK is giving out the room
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                if let Some(h) = me.upgrade().filter(|h| w > 1 && h.wide.replace(w) != w) {
+                    h.fit();
+                }
+                glib::ControlFlow::Break
+            });
         });
         let me = Rc::downgrade(&h);
         h.search.connect_activate(move |s| {
@@ -818,44 +972,47 @@ impl Home {
                 }
             });
         }
-        // an emptied search goes back to what YouTube recommends
         let me = Rc::downgrade(&h);
-        h.search.connect_search_changed(move |s| {
-            if let Some(h) = me.upgrade().filter(|h| s.text().is_empty() && h.feeds.is_visible() && h.feed_shown().is_none()) {
-                h.show_feed(0);
+        h.sidebar.connect_row_selected(move |_, row| {
+            if let (Some(h), Some(row)) = (me.upgrade(), row) {
+                h.show_spot(Spot::ALL[row.index() as usize]);
             }
         });
-        let me = Rc::downgrade(&h);
-        let lists_shown = move || {
-            if let Some(h) = me.upgrade() {
-                let there = match h.stack.visible_child_name().as_deref() {
-                    Some("gallery") => h.gallery.visible_child_name().as_deref() == Some("playlists"),
-                    Some("online") => h.feeds.is_visible() && h.feed_shown() == Some(FEEDS - 1),
-                    _ => false,
-                };
-                h.new_list.set_visible(there);
-            }
-        };
-        let f = lists_shown.clone();
-        h.stack.connect_visible_child_notify(move |_| f());
-        let f = lists_shown.clone();
-        h.gallery.connect_visible_child_notify(move |_| f());
-        let f = lists_shown.clone();
-        h.feed_buttons[FEEDS - 1].connect_toggled(move |_| f());
-        for (i, b) in h.feed_buttons.iter().enumerate() {
-            let me = Rc::downgrade(&h);
-            b.connect_clicked(move |_| {
-                if let Some(h) = me.upgrade() {
-                    h.search.set_text("");
-                    if h.feed_error.take().is_some() {
-                        h.feeds_read.set(None);
-                        h.read_feeds();
-                    }
-                    h.show_feed(i);
-                }
-            });
-        }
+        h.go(Spot::Home);
         h
+    }
+
+    /// To another page.
+    pub fn go(&self, to: Spot) {
+        self.sidebar.select_row(self.row_of(to).as_ref());
+    }
+
+    fn row_of(&self, s: Spot) -> Option<gtk::ListBoxRow> {
+        self.sidebar.row_at_index(s as i32)
+    }
+
+    /// Whether the account's pages are there.
+    pub fn has_feeds(&self) -> bool {
+        self.row_of(Spot::Recommended).is_some_and(|r| r.is_visible())
+    }
+
+    fn show_spot(self: &Rc<Self>, s: Spot) {
+        self.spot.set(s);
+        self.stack.set_visible_child_name(s.about().2);
+        self.title.set_title(s.title());
+        self.titles.set_visible_child_name(if s == Spot::Search { "search" } else { "title" });
+        self.new_list.set_visible(matches!(s, Spot::Lists | Spot::OnlineLists));
+        if s == Spot::Search && self.asked.borrow().is_empty() {
+            self.search.grab_focus();
+        }
+        if let Some(i) = s.feed() {
+            // asked for again: so is YouTube
+            if self.feed_error.take().is_some() {
+                self.feeds_read.set(None);
+                self.read_feeds();
+            }
+            self.show_feed(i);
+        }
     }
 
     /// Reads the folders again, on a thread, and shows what is there.
@@ -923,6 +1080,8 @@ impl Home {
         if *self.shown.borrow() == all {
             return;
         }
+        self.fits.borrow_mut().clear();
+        self.hero_box.take();
         // where the rows were scrolled to
         let mut places = std::collections::HashMap::new();
         while let Some(c) = self.start.first_child() {
@@ -942,6 +1101,28 @@ impl Home {
         self.shown.replace(all);
     }
 
+    /// The width of the start page; before it is shown, about that of the window.
+    fn page_width(&self) -> i32 {
+        [self.wide.get(), self.stack.width()].into_iter().find(|w| *w > 1).unwrap_or(1040)
+    }
+
+    fn fit(&self) {
+        let w = self.page_width();
+        for (all, square) in &*self.fits.borrow() {
+            for n in all {
+                n.set(row_width(card_width(w), *square), n.imp().shape.get(), true);
+            }
+        }
+        if let Some(b) = &*self.hero_box.borrow() {
+            b.set_height_request(self.hero_height(w));
+        }
+    }
+
+    fn hero_height(&self, w: i32) -> i32 {
+        let most = if (1..560).contains(&self.stack.height()) { 200 } else { 460 };
+        (w * 3 / 10).clamp(200, most)
+    }
+
     /// The one at the top: a click goes on with it.
     fn hero(&self, title: &str, c: &Card) {
         let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Cover).can_shrink(true).build();
@@ -954,14 +1135,17 @@ impl Home {
         }
         let icon = gtk::Image::builder().icon_name(c.icon()).pixel_size(96).css_classes(["dim-label"]).build();
         let progress = gtk::ProgressBar::builder().valign(gtk::Align::End).css_classes(["watched"]).fraction(c.progress).visible(c.progress > 0.0).build();
-        let over = gtk::Overlay::builder().child(&gtk::Box::builder().height_request(if (1..560).contains(&self.stack.height()) { 200 } else { 320 }).build()).build();
+        let over = gtk::Overlay::new();
+        let base = gtk::Box::builder().height_request(self.hero_height(self.page_width())).build();
+        over.set_child(Some(&base));
+        self.hero_box.replace(Some(base));
         let signs = signs(c);
         signs.add_css_class("large");
         for w in [icon.upcast_ref::<gtk::Widget>(), picture.upcast_ref(), words.upcast_ref(), progress.upcast_ref(), signs.upcast_ref()] {
             over.add_overlay(w);
         }
         show_picture(&self.pictures, &c.source, true, &picture, move || icon.set_visible(false));
-        let b = gtk::Button::builder().child(&over).css_classes(["hero"]).overflow(gtk::Overflow::Hidden).margin_start(24).margin_end(24).tooltip_text(&c.title).build();
+        let b = gtk::Button::builder().child(&over).css_classes(["hero"]).overflow(gtk::Overflow::Hidden).margin_start(EDGE).margin_end(EDGE).tooltip_text(&c.title).build();
         let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
         let (hands, card, over) = (self.hands.clone(), c.clone(), b.downgrade());
         click.connect_pressed(move |g, _, x, y| {
@@ -973,16 +1157,17 @@ impl Home {
         b.add_controller(click);
         let (hands, c) = (self.hands.clone(), c.clone());
         b.connect_clicked(move |_| (hands.open)(&c));
-        self.start.append(&adw::Clamp::builder().maximum_size(1200).child(&b).build());
+        self.start.append(&b);
     }
 
     fn row(&self, title: &str, cards: &[Card], at: f64) {
-        let row = gtk::Box::builder().spacing(6).margin_start(18).margin_end(18).build();
+        let row = gtk::Box::builder().margin_start(SIDE).margin_end(SIDE).build();
         for c in cards {
             let view = CardView::new(&self.hands);
-            view.fill(c, &self.pictures, true);
+            view.fill(c, &self.pictures, Some(card_width(self.page_width())));
+            self.fits.borrow_mut().push(([view.size.clone(), view.shape.clone()], c.square));
             view.frame.add_overlay(&signs(c));
-            let b = gtk::Button::builder().child(&view.root).css_classes(["flat", "card-button"]).valign(gtk::Align::Start).build();
+            let b = gtk::Button::builder().child(&view.root).css_classes(["flat", "card-button"]).valign(gtk::Align::Start).hexpand(false).build();
             let (hands, c) = (self.hands.clone(), c.clone());
             // the closure keeps the view while its picture comes
             b.connect_clicked(move |_| {
@@ -992,7 +1177,7 @@ impl Home {
             row.append(&b);
         }
         let part = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
-        part.append(&gtk::Label::builder().label(title).xalign(0.0).css_classes(["title-4"]).margin_start(24).build());
+        part.append(&gtk::Label::builder().label(title).xalign(0.0).css_classes(["title-4"]).margin_start(EDGE).margin_end(EDGE).build());
         let scroller = gtk::ScrolledWindow::builder().vscrollbar_policy(gtk::PolicyType::Never).child(&row).build();
         if at > 0.0 {
             // as soon as it is wide enough
@@ -1009,57 +1194,44 @@ impl Home {
         self.start.append(&part);
     }
 
-    fn say(&self, title: &str, text: &str, accounts: bool) {
-        self.web_status.set_title(title);
-        self.web_status.set_description(Some(&glib::markup_escape_text(text)));
-        self.accounts.set_visible(accounts);
-        self.web_pages.set_visible_child_name("status");
-    }
-
-    /// Which of the feeds is in sight.
-    fn feed_shown(&self) -> Option<usize> {
-        self.feed_buttons.iter().position(|b| b.is_active())
-    }
-
-    pub fn show_feed(&self, at: usize) {
-        // a search that is still going on does not count any more
-        self.turn.set(self.turn.get() + 1);
-        if let Some(p) = self.asking.take() {
-            p.force_exit();
-        }
-        for (i, b) in self.feed_buttons.iter().enumerate() {
-            b.set_active(i == at);
-        }
-        self.asked.take();
-        self.filters.bar.set_visible(false);
-        self.results.next.take();
+    fn show_feed(&self, at: usize) {
         let cards = self.feed_cards.borrow()[at].clone();
+        let list = &self.feed.list;
         if !cards.is_empty() {
-            if self.cards(&self.found, usize::MAX) != cards {
-                self.results.show(cards, None);
+            // not when it has grown meanwhile: somebody is reading it
+            if !self.cards(&list.store, usize::MAX).starts_with(&cards) {
+                list.show(cards, self.feed_next.borrow()[at].clone());
             }
-            self.web_pages.set_visible_child_name("grid");
+            self.feed.pages.set_visible_child_name("grid");
         } else if self.feeds_busy.get() {
-            self.web_pages.set_visible_child_name("busy");
+            self.feed.pages.set_visible_child_name("busy");
         } else if let Some(e) = &*self.feed_error.borrow() {
-            self.say("YouTube Did Not Answer", e, true);
+            self.feed.say("YouTube Did Not Answer", e, true);
         } else {
-            self.say("Nothing Here", if at == FEEDS - 1 { "You have no playlists on YouTube." } else { "YouTube's page has no videos." }, false);
+            self.feed.say("Nothing Here", ["YouTube has no recommendations for you.", "There is nothing new from the channels you follow.", "You are not subscribed to a channel.", "You have no playlists on YouTube."][at], false);
+        }
+    }
+
+    fn show_feeds(&self, yes: bool) {
+        for s in Spot::ALL.into_iter().filter(|s| s.feed().is_some()) {
+            if let Some(r) = self.row_of(s) {
+                r.set_visible(yes);
+            }
         }
     }
 
     /// Signed out: nothing of the account stays.
     fn no_account(&self) {
-        if self.feeds.is_visible() {
-            self.feeds.set_visible(false);
+        if self.has_feeds() {
+            self.show_feeds(false);
             self.feed_cards.take();
+            self.feed_next.take();
             self.feed_error.take();
             self.feeds_read.set(None);
-            self.feed_buttons.iter().for_each(|b| b.set_active(false));
-            self.results.show(Vec::new(), None);
-            self.asked.take();
-            self.filters.bar.set_visible(false);
-            self.say("Search YouTube", NO_ACCOUNT, true);
+            self.feed.list.show(Vec::new(), None);
+            if self.spot.get().feed().is_some() {
+                self.go(Spot::Search);
+            }
             self.show_start();
         }
     }
@@ -1082,22 +1254,21 @@ impl Home {
                 }
                 return;
             }
-            if !h.feeds.is_visible() {
-                h.feeds.set_visible(true);
-                if h.search.text().is_empty() {
-                    h.show_feed(0);
-                }
-            }
+            h.show_feeds(true);
             drop(h);
             let mut error = None;
             for i in 0..FEEDS {
                 let r = gio::spawn_blocking(move || match Feed::ALL.get(i) {
-                    Some(f) => account::read(*f).map(|v| v.iter().map(online).collect::<Vec<_>>()),
-                    None => account::playlists().map(|l| l.iter().map(Card::list).collect()),
+                    None if i == 2 => account::channels().map(|(v, next)| (v.iter().map(Card::found).collect(), next)),
+                    Some(f) => account::read(*f).map(|(v, next)| (v.iter().map(online).collect::<Vec<_>>(), next)),
+                    None => account::playlists().map(|l| (l.iter().map(Card::list).collect(), None)),
                 }).await.unwrap_or_else(|_| Err("Reading YouTube's page failed.".into()));
                 let Some(h) = me.upgrade() else { return };
                 match r {
-                    Ok(cards) => h.feed_cards.borrow_mut()[i] = cards,
+                    Ok((cards, next)) => {
+                        h.feed_cards.borrow_mut()[i] = cards;
+                        h.feed_next.borrow_mut()[i] = next;
+                    }
                     // no for one is no for all
                     Err(e) => {
                         error = Some(e);
@@ -1105,6 +1276,9 @@ impl Home {
                     }
                 }
                 h.show_start();
+                if h.spot.get().feed() == Some(i) {
+                    h.show_feed(i);
+                }
             }
             let signed_in = there().await;
             let Some(h) = me.upgrade() else { return };
@@ -1116,7 +1290,7 @@ impl Home {
             // user or YouTube again and again (the button does)
             h.feeds_read.set(Some(Instant::now()));
             h.feed_error.replace(error);
-            if let Some(at) = h.feed_shown() {
+            if let Some(at) = h.spot.get().feed() {
                 h.show_feed(at);
             }
         });
@@ -1131,8 +1305,7 @@ impl Home {
         if let Some(p) = self.asking.take() {
             p.force_exit();
         }
-        self.feed_buttons.iter().for_each(|b| b.set_active(false));
-        self.web_pages.set_visible_child_name("busy");
+        self.results.pages.set_visible_child_name("busy");
         self.asked.replace(words.into());
         self.filters.bar.set_visible(true);
         self.filters.mark();
@@ -1159,11 +1332,11 @@ impl Home {
     fn results(&self, r: Listing) {
         match r {
             Ok(p) if !p.items.is_empty() => {
-                self.results.show(p.items.iter().map(Card::found).collect(), p.more);
-                self.web_pages.set_visible_child_name("grid");
+                self.results.list.show(p.items.iter().map(Card::found).collect(), p.more);
+                self.results.pages.set_visible_child_name("grid");
             }
-            Ok(_) => self.say("Nothing Found", "Try other words or filters.", false),
-            Err(e) => self.say("YouTube Did Not Answer", &e, false),
+            Ok(_) => self.results.say("Nothing Found", "Try other words or filters.", false),
+            Err(e) => self.results.say("YouTube Did Not Answer", &e, false),
         }
     }
 
@@ -1191,7 +1364,7 @@ fn grid(store: &gio::ListStore, pictures: &Rc<Pictures>, hands: &Rc<Hands>) -> g
     factory.connect_bind(move |_, i| {
         let card = i.downcast_ref::<gtk::ListItem>().and_then(|i| i.item()).and_downcast::<glib::BoxedAnyObject>();
         if let (Some(view), Some(card)) = (find(&v, i), card) {
-            view.fill(&card.borrow::<Card>(), &p, false);
+            view.fill(&card.borrow::<Card>(), &p, None);
         }
     });
     let v = views.clone();
@@ -1201,7 +1374,7 @@ fn grid(store: &gio::ListStore, pictures: &Rc<Pictures>, hands: &Rc<Hands>) -> g
         }
     });
     factory.connect_teardown(move |_, i| views.borrow_mut().retain(|(o, _)| o.upcast_ref::<glib::Object>() != i));
-    let view = gtk::GridView::builder().model(&gtk::NoSelection::new(Some(store.clone()))).factory(&factory).single_click_activate(true).min_columns(1).max_columns(8).css_classes(["cards"]).build();
+    let view = gtk::GridView::builder().model(&gtk::NoSelection::new(Some(store.clone()))).factory(&factory).single_click_activate(true).min_columns(1).max_columns(COLUMNS as u32).css_classes(["cards"]).build();
     let hands = hands.clone();
     view.connect_activate(move |g, at| {
         let card = g.model().and_then(|m| m.item(at)).and_downcast::<glib::BoxedAnyObject>().map(|b| b.borrow::<Card>().clone());
@@ -1210,4 +1383,19 @@ fn grid(store: &gio::ListStore, pictures: &Rc<Pictures>, hands: &Rc<Hands>) -> g
         }
     });
     gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&view).build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::card_width;
+
+    #[test]
+    fn widths() {
+        // four of them, one of them, and never more room than there is
+        assert_eq!((card_width(1030), card_width(350)), (235, 310));
+        for page in 360..4000 {
+            let w = card_width(page);
+            assert!((220..480).contains(&w) && w + 16 <= page - 24, "{page}: {w}");
+        }
+    }
 }

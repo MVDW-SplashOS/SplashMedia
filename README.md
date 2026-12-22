@@ -11,7 +11,8 @@ so it plays what mpv plays; the window follows GNOME's design.
   and order; more comes as you scroll. A channel has a page of its own: its
   videos, Shorts, streams and playlists, and a search in it. Sign in to Google
   in Settings, under Accounts, or on youtube.com in your default browser, and
-  your recommendations, subscriptions and playlists are here.
+  your recommendations, what is new from your
+  subscriptions, the channels you follow and your playlists are here.
 - **Gallery**: the videos, music and pictures of your folders (an album is a
   folder), and your playlists.
 - **Playlists**: on this computer, with files and online videos together, or on
@@ -70,6 +71,7 @@ as it is.
 | `[`, `]` | slower, faster |
 | `,`, `.` | one picture back, on |
 | Ctrl+D | add to a playlist |
+| Ctrl+F | search |
 
 | Pictures | |
 |-----|---|
@@ -129,10 +131,11 @@ splash_media:
 
 ```sh
 cargo test --lib
-env -u WAYLAND_DISPLAY GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a cargo test --test gui
+env -u WAYLAND_DISPLAY GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a cargo test --test gui --test online
 ```
 
-The GUI test opens the real window and plays small files that ffmpeg makes;
+`gui` and `online` open the real window; they play small files that ffmpeg makes,
+and ask a YouTube that is made up (`tests/common`);
 without unsetting `WAYLAND_DISPLAY` it would open on your own desktop.
 `SPLASH_SHOTS=<dir>` saves pictures of it.
 
