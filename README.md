@@ -94,7 +94,9 @@ as it is.
 cargo build --release
 ```
 
-On Debian: `sudo apt install libgtk-4-dev libadwaita-1-dev libmpv-dev ffmpeg yt-dlp`.
+On Debian: `sudo apt install libgtk-4-dev libadwaita-1-dev libmpv-dev ffmpeg quickjs`,
+and a recent [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) as
+`~/.local/share/splash-downloads/yt-dlp` (Debian's is too old for YouTube).
 
 Needs GTK 4.12+, libadwaita 1.5+ and libmpv (mpv 0.37+). On SplashOS that
 libadwaita is [SplashAdwaita](https://github.com/MVDW-SplashOS/SplashAdwaita),

@@ -28,6 +28,11 @@ pub fn yt_dlp() -> Ask {
         let program = program();
         let mut argv: Vec<&OsStr> = vec![program.as_os_str()];
         argv.extend(["--ignore-config", "--no-warnings", "--no-progress", "--socket-timeout", "15"].map(OsStr::new));
+        // YouTube's challenges; without --ignore-config /etc/yt-dlp.conf would
+        // say so. (Not everywhere: a yt-dlp from before 2025.11 does not know it.)
+        if glib::find_program_in_path("qjs").is_some() {
+            argv.extend(["--js-runtimes", "quickjs"].map(OsStr::new));
+        }
         argv.extend(args.iter().map(OsStr::new));
         match gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE) {
             Err(_) => {
@@ -51,6 +56,9 @@ pub fn yt_dlp() -> Ask {
 
 /// yt-dlp's last error, without its prefixes.
 fn explain(stderr: &str) -> String {
+    if stderr.contains("no such option") {
+        return "This yt-dlp is too old. Update it: in SplashOS Downloads, “Update Video Support”.".into();
+    }
     let line = stderr.lines().rev().find(|l| l.starts_with("ERROR:")).unwrap_or("").trim_start_matches("ERROR:").trim();
     if line.contains("Failed to resolve") || line.contains("Name or service not known") || line.contains("Network is unreachable") {
         return "There is no internet connection.".into();
@@ -298,6 +306,7 @@ mod tests {
     fn errors() {
         assert_eq!(explain("WARNING: x\nERROR: [youtube] abc: Video unavailable\n"), "Video unavailable");
         assert_eq!(explain("ERROR: [x] a: Unable to download: Failed to resolve 'x'"), "There is no internet connection.");
+        assert!(explain("Usage: yt-dlp\n\nyt-dlp: error: no such option: --js-runtimes\n").contains("too old"));
         assert_eq!(explain(""), "The video could not be opened.");
     }
 }
