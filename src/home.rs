@@ -265,6 +265,10 @@ impl Home {
             b.connect_clicked(move |_| {
                 if let Some(h) = me.upgrade() {
                     h.search.set_text("");
+                    if h.feed_error.take().is_some() {
+                        h.feeds_read.set(None);
+                        h.read_feeds();
+                    }
                     h.show_feed(i);
                 }
             });
@@ -379,51 +383,67 @@ impl Home {
         }
     }
 
+    /// Signed out: nothing of the account stays.
+    fn no_account(&self) {
+        if self.feeds.is_visible() {
+            self.feeds.set_visible(false);
+            self.feed_cards.take();
+            self.feed_error.take();
+            self.feeds_read.set(None);
+            self.feed_buttons.iter().for_each(|b| b.set_active(false));
+            self.found.remove_all();
+            self.say("Search YouTube", NO_ACCOUNT, true);
+            self.show_start();
+        }
+    }
+
     /// Reads YouTube's pages when somebody is signed in and they are old.
     pub fn read_feeds(self: &Rc<Self>) {
-        if !account::signed_in() {
-            // signed out in the meantime
-            if self.feeds.is_visible() {
-                self.feeds.set_visible(false);
-                self.feed_cards.take();
-                self.feeds_read.set(None);
-                self.feed_buttons.iter().for_each(|b| b.set_active(false));
-                self.found.remove_all();
-                self.say("Search YouTube", NO_ACCOUNT, true);
-            }
+        if self.feeds_busy.replace(true) {
             return;
-        }
-        if self.feeds_busy.get() || self.feeds_read.get().is_some_and(|t| t.elapsed() < FRESH) {
-            return;
-        }
-        self.feeds_busy.set(true);
-        if !self.feeds.is_visible() {
-            self.feeds.set_visible(true);
-            if self.search.text().is_empty() {
-                self.show_feed(0);
-            }
         }
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
+            let there = || async { gio::spawn_blocking(account::signed_in).await.unwrap_or(false) };
+            let signed_in = there().await;
+            let Some(h) = me.upgrade() else { return };
+            if !signed_in || h.feeds_read.get().is_some_and(|t| t.elapsed() < FRESH) {
+                h.feeds_busy.set(false);
+                if !signed_in {
+                    h.no_account();
+                }
+                return;
+            }
+            if !h.feeds.is_visible() {
+                h.feeds.set_visible(true);
+                if h.search.text().is_empty() {
+                    h.show_feed(0);
+                }
+            }
+            drop(h);
             let mut error = None;
             for (i, feed) in Feed::ALL.into_iter().enumerate() {
                 let r = gio::spawn_blocking(move || account::read(feed)).await.unwrap_or_else(|_| Err("Reading YouTube's page failed.".into()));
                 let Some(h) = me.upgrade() else { return };
-                // signed out while it was read
-                if !account::signed_in() {
-                    h.feeds_busy.set(false);
-                    return h.refresh();
-                }
                 match r {
                     Ok(v) => h.feed_cards.borrow_mut()[i] = v.iter().map(online).collect(),
-                    Err(e) => error = Some(e),
+                    // no for one is no for all
+                    Err(e) => {
+                        error = Some(e);
+                        break;
+                    }
                 }
                 h.show_start();
             }
+            let signed_in = there().await;
             let Some(h) = me.upgrade() else { return };
             h.feeds_busy.set(false);
-            // after an error, again at the next look
-            h.feeds_read.set(error.is_none().then(Instant::now));
+            if !signed_in {
+                return h.no_account();
+            }
+            // after an error too: coming back to the window must not ask the
+            // user or YouTube again and again (the button does)
+            h.feeds_read.set(Some(Instant::now()));
             h.feed_error.replace(error);
             if let Some(at) = h.feed_shown() {
                 h.show_feed(at);

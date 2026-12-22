@@ -1,14 +1,17 @@
 //! What YouTube recommends the user, and their subscriptions. Settings →
-//! Accounts signs in (Surf shows Google's page) and leaves the session in a
-//! cookie file. With it this reads the pages of youtube.com, as a browser
-//! does: Google's API gives no recommendations.
+//! Accounts signs in (Surf shows Google's page); its service
+//! `com.splashos.Accounts` (SplashSettings' src/accounts.rs) hands out the
+//! session. With it this reads the pages of youtube.com, as a browser does:
+//! Google's API gives no recommendations.
 //!
 //! The session is only used for these pages. Searching and playing stay
 //! anonymous (yt-dlp does not get it).
 
 use crate::web::Video;
-use gtk::glib;
+use gtk::prelude::*;
+use gtk::{gio, glib};
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -42,13 +45,37 @@ const AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, 
 const SIGNED_OUT: &str = "YouTube signed you out. Sign out and in again in Settings, under Accounts.";
 const CHANGED: &str = "YouTube's page could not be read. Media Player may need an update.";
 
-/// Where Settings leaves the session.
-pub fn session() -> PathBuf {
-    glib::user_data_dir().join("splashos/accounts/google.cookies")
+const NOT_ALLOWED: &str = "Media Player may not use your account. You can allow it in Settings, under Accounts.";
+
+/// Asks the accounts service. It may have to ask the user: `patient`.
+fn ask(method: &str, args: Option<glib::Variant>, patient: bool) -> Result<glib::Variant, glib::Error> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    bus.call_sync(Some("com.splashos.Accounts"), "/com/splashos/Accounts", "com.splashos.Accounts1", method, args.as_ref(), None, gio::DBusCallFlags::NONE, if patient { i32::MAX } else { 5000 }, gio::Cancellable::NONE)
 }
 
+/// Whether there is a YouTube account; on a thread, as it can take a moment.
 pub fn signed_in() -> bool {
-    session().is_file()
+    // (no such service: another distribution)
+    ask("ListAccounts", None, false).is_ok_and(|r| r.child_value(0).get::<Vec<String>>().is_some_and(|l| l.iter().any(|s| s == "youtube")))
+}
+
+/// A file only the user can read, gone when this is.
+struct Jar(PathBuf);
+
+impl Jar {
+    fn new(name: &str, text: &str) -> std::io::Result<Jar> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let jar = Jar(glib::user_runtime_dir().join(format!("splash-player-{}-{name}", std::process::id())));
+        let _ = std::fs::remove_file(&jar.0);
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&jar.0)?.write_all(text.as_bytes())?;
+        Ok(jar)
+    }
+}
+
+impl Drop for Jar {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Reads a feed; on a thread, it takes a while.
@@ -56,13 +83,29 @@ pub fn read(feed: Feed) -> Result<Vec<Video>, String> {
     // YouTube renews cookies in its answers: one at a time
     static TURN: Mutex<()> = Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let jar = session();
-    let new = jar.with_extension("new");
-    let _ = std::fs::remove_file(&new);
+    let session = ask("GetSession", Some(("youtube",).to_variant()), true).map_err(|e| match gio::DBusError::remote_error(&e) {
+        Some(name) if name.ends_with(".Denied") => NOT_ALLOWED.to_string(),
+        _ => "The account in Settings did not answer.".into(),
+    })?;
+    let cookies = session.child_value(0).get::<String>().unwrap_or_default();
+    let files = Jar::new("cookies", &cookies).and_then(|old| Ok((old, Jar::new("renewed", "")?)));
+    let (old, new) = files.map_err(|e| e.to_string())?;
+    let videos = page(feed, &old.0, &new.0)?;
+    let renewed = std::fs::read_to_string(&new.0).unwrap_or_default();
+    if !renewed.is_empty() && renewed != cookies {
+        // (it says no when the user signed out in the meantime)
+        if let Err(e) = ask("RenewSession", Some(("youtube", renewed).to_variant()), false) {
+            eprintln!("splash-player: the YouTube session was not renewed: {e}");
+        }
+    }
+    Ok(videos)
+}
+
+fn page(feed: Feed, jar: &Path, new: &Path) -> Result<Vec<Video>, String> {
     let answer = Command::new("curl")
         .args(["--silent", "--show-error", "--fail", "--location", "--compressed", "--proto", "=https", "--max-time", "25", "--max-filesize", "20000000", "--user-agent", AGENT, "--header", "Accept-Language: en", "--cookie"])
-        .arg(&jar).arg("--cookie-jar").arg(&new).args(["--", feed.url()]).output();
-    let videos = match answer {
+        .arg(jar).arg("--cookie-jar").arg(new).args(["--", feed.url()]).output();
+    match answer {
         Err(_) => Err("YouTube needs curl, which is not installed.".into()),
         Ok(o) if !o.status.success() => Err(match o.status.code() {
             Some(5..=7) => "There is no internet connection.".into(),
@@ -70,22 +113,6 @@ pub fn read(feed: Feed) -> Result<Vec<Video>, String> {
             _ => "YouTube did not answer.".into(),
         }),
         Ok(o) => videos(&String::from_utf8_lossy(&o.stdout)),
-    };
-    if videos.is_ok() {
-        keep(&new, &jar);
-    }
-    let _ = std::fs::remove_file(&new);
-    videos
-}
-
-/// The renewed cookies; not when the user signed out in the meantime.
-fn keep(new: &Path, jar: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let private = std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o600));
-    if private.is_ok() && jar.is_file() {
-        if let Err(e) = std::fs::rename(new, jar) {
-            eprintln!("splash-player: the YouTube session was not renewed: {e}");
-        }
     }
 }
 

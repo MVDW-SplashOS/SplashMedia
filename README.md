@@ -26,10 +26,9 @@ YouTube what you watched.
 Google's API gives no recommendations, so this works as in Grayjay: you sign
 in on Google's own page, and Media Player reads youtube.com with that session,
 as a browser does. When YouTube changes its pages, `src/account.rs` has to
-follow. The page comes from Surf (`surf-browser --sign-in`); only YouTube's
-cookies are kept, in `~/.local/share/splashos/accounts/google.cookies`,
-readable for you alone but not encrypted. Searching and playing do not use
-them.
+follow. The session comes from SplashOS's accounts service
+(`com.splashos.Accounts`, in SplashSettings), which has only YouTube's cookies.
+Searching and playing do not use them.
 
 | Key | |
 |-----|---|

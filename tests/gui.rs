@@ -70,6 +70,8 @@ fn serve(file: &Path) -> u16 {
     port
 }
 
+const ACCOUNTS: &str = r#"<node><interface name="com.splashos.Accounts1"><method name="ListAccounts"><arg type="as" direction="out"/></method><method name="GetSession"><arg type="s" direction="in"/><arg type="s" direction="out"/></method><method name="RenewSession"><arg type="s" direction="in"/><arg type="s" direction="in"/></method></interface></node>"#;
+
 /// YouTube, signed in: renews the session with every page.
 const CURL: &str = r#"#!/bin/sh
 for a; do
@@ -247,15 +249,39 @@ fn main() {
     std::fs::write(bin.join("curl"), CURL).unwrap();
     std::fs::set_permissions(bin.join("curl"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
-    let session = splash_player::account::session();
-    assert!(session.starts_with(&home), "{session:?}");
-    std::fs::create_dir_all(session.parent().unwrap()).unwrap();
-    std::fs::write(&session, "old").unwrap();
+    // the accounts service: None is signed out
+    let session: Rc<RefCell<Option<String>>> = Rc::default();
+    let allowed = Rc::new(std::cell::Cell::new(false));
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
+    let node = gio::DBusNodeInfo::for_xml(ACCOUNTS).unwrap();
+    let (s, ok) = (session.clone(), allowed.clone());
+    bus.register_object("/com/splashos/Accounts", &node.lookup_interface("com.splashos.Accounts1").unwrap())
+        .method_call(move |_, _, _, _, method, args, call| match method {
+            "ListAccounts" => call.return_value(Some(&(s.borrow().iter().map(|_| "youtube").collect::<Vec<_>>(),).to_variant())),
+            _ if !ok.get() => call.return_dbus_error("com.splashos.Accounts.Error.Denied", "no"),
+            "GetSession" => call.return_value(Some(&(s.borrow().clone().unwrap(),).to_variant())),
+            _ => {
+                s.replace(args.child_value(1).get());
+                call.return_value(None)
+            }
+        })
+        .build()
+        .unwrap();
+    let _name = gio::bus_own_name_on_connection(&bus, "com.splashos.Accounts", gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {});
+    session.replace(Some("old".into()));
     m.stack.set_visible_child_name("youtube");
+    // the user does not let it
     m.read_feeds();
+    let status = || m.web_pages.visible_child_name().unwrap().to_string();
+    until("refused", || m.feeds.is_visible() && status() == "status");
+    assert_eq!(m.found.n_items(), 0);
+    // then does, and presses the button again
+    allowed.set(true);
+    m.feed_buttons[0].emit_clicked();
     until("recommendations", || titles(&m.found) == ["For You"]);
-    until("the session is renewed", || std::fs::read_to_string(&session).unwrap() == "renewed 2");
-    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&session).unwrap().permissions()) & 0o777, 0o600);
+    until("the session is renewed", || session.borrow().as_deref() == Some("renewed 2"));
+    let runtime = glib::user_runtime_dir();
+    until("no cookies are left", || !std::fs::read_dir(&runtime).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with(&format!("splash-player-{}-", std::process::id()))));
     settle(300);
     shot(&w.window, "recommended");
     m.feed_buttons[1].emit_clicked();
@@ -273,9 +299,11 @@ fn main() {
     let found = m.cards(&m.found, 9);
     assert!(m.feed_buttons.iter().all(|b| !b.is_active()));
     // signed out: nothing of it stays, and the search does
-    std::fs::remove_file(&session).unwrap();
-    m.read_feeds();
-    assert!(!m.feeds.is_visible() && m.found.n_items() == 0);
+    session.take();
+    until("it is signed out", || {
+        m.read_feeds();
+        !m.feeds.is_visible() && m.found.n_items() == 0
+    });
     w.play(&found[0]);
     until("the online video", || p.position.get() > 0.5 && p.now.borrow().uri == found[0].uris[0]);
     assert_eq!(p.now.borrow().title, "Online & Video");
