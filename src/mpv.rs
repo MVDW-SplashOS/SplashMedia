@@ -165,7 +165,8 @@ type Listener = Box<dyn Fn(Event)>;
 
 pub struct Mpv {
     h: *mut c_void,
-    render: Cell<*mut c_void>,
+    /// null when nothing is drawn; shared with what is waiting to draw
+    render: Rc<Cell<*mut c_void>>,
     waker: RefCell<Option<Box<Waker>>>,
     draw_waker: RefCell<Option<Box<Waker>>>,
     listener: RefCell<Option<Rc<Listener>>>,
@@ -192,7 +193,7 @@ impl Mpv {
                 return Err(e);
             }
             mpv_hook_add(h, 0, c"on_load".as_ptr(), 50);
-            let m = Rc::new(Mpv { h, render: Cell::new(std::ptr::null_mut()), waker: RefCell::default(), draw_waker: RefCell::default(), listener: RefCell::default() });
+            let m = Rc::new(Mpv { h, render: Rc::new(Cell::new(std::ptr::null_mut())), waker: RefCell::default(), draw_waker: RefCell::default(), listener: RefCell::default() });
             let weak = Rc::downgrade(&m);
             let waker = on_wake(move || {
                 if let Some(m) = weak.upgrade() {
@@ -310,14 +311,17 @@ impl Mpv {
         params.push(RenderParam { kind: 0, data: std::ptr::null_mut() });
         let mut r = std::ptr::null_mut();
         check(unsafe { mpv_render_context_create(&mut r, self.h, params.as_mut_ptr()) })?;
+        self.render.set(r);
+        let now = self.render.clone();
         let waker = on_wake(move || {
+            // a wake can still be queued when the context is gone
+            let r = now.get();
             // 1: there is a new picture
-            if unsafe { mpv_render_context_update(r) } & 1 != 0 {
+            if !r.is_null() && unsafe { mpv_render_context_update(r) } & 1 != 0 {
                 redraw();
             }
         });
         unsafe { mpv_render_context_set_update_callback(r, Some(wake), &*waker as *const Waker as *mut c_void) };
-        self.render.set(r);
         self.draw_waker.replace(Some(waker));
         Ok(())
     }
@@ -345,8 +349,6 @@ impl Mpv {
         if !r.is_null() {
             unsafe {
                 mpv_render_context_set_update_callback(r, None, std::ptr::null_mut());
-                // first the waker: a wake that is still queued must not
-                // reach the freed context
                 self.draw_waker.replace(None);
                 mpv_render_context_free(r);
             }
