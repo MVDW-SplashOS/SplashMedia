@@ -140,14 +140,28 @@ impl Window {
         // the bar with what plays, below the media centre
         let mini_title = gtk::Label::builder().ellipsize(pango::EllipsizeMode::End).xalign(0.0).hexpand(true).css_classes(["heading"]).build();
         let to_player = gtk::Button::builder().child(&mini_title).css_classes(["flat"]).hexpand(true).tooltip_text("Back to the Player").action_name("win.player").build();
+        let round = |icon: &str, tip: &str| gtk::Button::builder().icon_name(icon).tooltip_text(tip).css_classes(["circular", "flat"]).build();
+        let mini_previous = round("media-skip-backward-symbolic", "Previous");
+        let mini_next = round("media-skip-forward-symbolic", "Next");
         let mini_play = gtk::Button::builder().css_classes(["circular", "flat"]).build();
-        let mini_stop = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Stop").css_classes(["circular", "flat"]).build();
+        let mini_stop = round("window-close-symbolic", "Stop");
+        // they do what the buttons of the player do
+        for (small, large) in [(&mini_previous, &player.previous), (&mini_next, &player.next)] {
+            large.bind_property("sensitive", small, "sensitive").sync_create().build();
+            let large = large.downgrade();
+            small.connect_clicked(move |_| {
+                if let Some(b) = large.upgrade() {
+                    b.emit_clicked();
+                }
+            });
+        }
         player.play.bind_property("icon-name", &mini_play, "icon-name").sync_create().build();
         player.play.bind_property("tooltip-text", &mini_play, "tooltip-text").sync_create().build();
         let bar = gtk::Box::builder().spacing(6).css_classes(["toolbar"]).build();
         bar.append(&to_player);
-        bar.append(&mini_play);
-        bar.append(&mini_stop);
+        for b in [&mini_previous, &mini_play, &mini_next, &mini_stop] {
+            bar.append(b);
+        }
         let mini = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideUp).child(&bar).build();
         let nav = adw::NavigationView::new();
         nav.add(&adw::NavigationPage::builder().title("Media").tag("home").child(&home.page).build());
@@ -335,10 +349,6 @@ impl Window {
         let card = Card { what: What::Picture, title: library::title(path), subtitle: String::new(), source: crate::home::Source::File(path.clone()), uris: vec![gio::File::for_path(path).uri().into()], ..Default::default() };
         if let Some(e) = card.remembered() {
             self.player.history.put(e);
-        }
-        // a video does not go on unseen; music does
-        if self.player.now.borrow().video && self.player.now.borrow().playing {
-            self.player.toggle();
         }
         self.pages.set_visible_child_name("viewer");
         self.viewer.open(files, at);
@@ -539,10 +549,10 @@ impl Window {
                 w.awake.set(if key == 0 { 0 } else { key << 16 | (a.inhibit(Some(&w.window), flags, Some("Playing")) & 0xffff) });
             }
         });
-        // the first video gives the window its shape
+        // the first video gives the window its shape, when it is looked at
         let me = Rc::downgrade(self);
         self.player.sized.replace(Some(Box::new(move |vw, vh| {
-            let Some(w) = me.upgrade().filter(|w| !w.window.is_maximized() && !w.window.is_fullscreen() && !w.fitted.replace(true)) else { return };
+            let Some(w) = me.upgrade().filter(|w| w.pages.visible_child_name().as_deref() == Some("player") && !w.window.is_maximized() && !w.window.is_fullscreen() && !w.fitted.replace(true)) else { return };
             let screen = w.window.surface().and_then(|s| gtk::prelude::WidgetExt::display(&w.window).monitor_at_surface(&s)).map(|m| m.geometry());
             let (mw, mh) = screen.map_or((1280.0, 720.0), |g| (g.width() as f64 * 0.75, g.height() as f64 * 0.75));
             let (vw, vh) = (vw as f64, vh as f64);

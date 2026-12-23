@@ -251,10 +251,18 @@ fn main() {
     until("the next", || p.now.borrow().title == "Other");
     p.previous.emit_clicked();
     until("the one before", || p.now.borrow().title == "Song");
-    p.actions.activate_action("shuffle", None);
     // the small bar below the media centre
     w.show_home();
     let mini = every::<gtk::Button>(&w.mini);
+    let skip = |to: &str| mini.iter().find(|b| b.icon_name().is_some_and(|i| i.contains(to))).unwrap();
+    assert!(!skip("skip-backward").is_sensitive() && skip("skip-forward").is_sensitive());
+    skip("skip-forward").emit_clicked();
+    until("the next from below", || p.now.borrow().title == "Other" && w.mini_title.label() == "Other");
+    until("no other after it", || skip("skip-backward").is_sensitive() && !skip("skip-forward").is_sensitive());
+    skip("skip-backward").emit_clicked();
+    until("the one before from below", || p.now.borrow().title == "Song");
+    assert_eq!(w.pages.visible_child_name().as_deref(), Some("home"));
+    p.actions.activate_action("shuffle", None);
     let playing = p.now.borrow().playing;
     mini.iter().find(|b| b.icon_name().is_some_and(|i| i.contains("playback"))).unwrap().emit_clicked();
     until("paused from below", || p.now.borrow().playing != playing);

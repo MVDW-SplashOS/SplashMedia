@@ -141,6 +141,14 @@ fn main() {
     p.back.emit_clicked();
     assert_eq!(page(), "home");
     assert!(w.mini.reveals_child() && w.mini_title.label() == "The Test Film" && p.now.borrow().playing);
+    // and on while a picture is looked at
+    w.open_card(&m.cards(&m.images, 9).into_iter().find(|c| c.title == "a 1").unwrap());
+    until("a picture over the film", || page() == "viewer" && v.canvas.size() == (400.0, 600.0));
+    let at = p.position.get();
+    until("the film goes on", || p.position.get() > at + 0.5);
+    assert!(p.now.borrow().playing);
+    v.back.emit_clicked();
+    assert!(page() == "home" && w.mini.reveals_child());
     m.go(Spot::Home);
     until("continue watching", || says(m.start.upcast_ref(), "Continue Watching") && says(m.start.upcast_ref(), "Recently Viewed"));
     settle(700);
