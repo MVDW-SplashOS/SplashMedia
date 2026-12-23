@@ -153,6 +153,11 @@ fn main() {
     until("continue watching", || says(m.start.upcast_ref(), "Continue Watching") && says(m.start.upcast_ref(), "Recently Viewed"));
     settle(700);
     shot(&w.window, "continue");
+    // the desktop does not shine through the bar below
+    let bar = s.home.join("bar.png");
+    until("a picture of the bar", || ui::screenshot(&w.mini, &bar));
+    let bar = gtk::gdk_pixbuf::Pixbuf::from_file(&bar).unwrap();
+    assert!(!bar.has_alpha() || bar.read_pixel_bytes().chunks(bar.rowstride() as usize).all(|r| r[..bar.width() as usize * 4].chunks(4).all(|p| p[3] == 255)), "the bar is see-through");
     // the window has its own shape again
     until("the shape of before", || (w.window.width(), w.window.height()) == before);
     // what it is, and off the page and on again

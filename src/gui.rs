@@ -157,7 +157,7 @@ impl Window {
         }
         player.play.bind_property("icon-name", &mini_play, "icon-name").sync_create().build();
         player.play.bind_property("tooltip-text", &mini_play, "tooltip-text").sync_create().build();
-        let bar = gtk::Box::builder().spacing(6).css_classes(["toolbar"]).build();
+        let bar = gtk::Box::builder().spacing(6).css_classes(["toolbar", "mini"]).build();
         bar.append(&to_player);
         for b in [&mini_previous, &mini_play, &mini_next, &mini_stop] {
             bar.append(b);
