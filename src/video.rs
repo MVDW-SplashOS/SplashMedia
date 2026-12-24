@@ -13,6 +13,7 @@ pub fn new(mpv: &Rc<Mpv>) -> gtk::GLArea {
         if let Some(e) = a.error() {
             return eprintln!("splash-media: no OpenGL: {e}");
         }
+        find_delete_sync();
         // mpv's sharp scaling draws black or a grid on Mesa's CPU renderer
         // (virtual machines), and is slow there
         if ["llvmpipe", "softpipe", "swrast"].iter().any(|n| crate::mpv::renderer().contains(n)) {
@@ -43,6 +44,20 @@ pub fn new(mpv: &Rc<Mpv>) -> gtk::GLArea {
     });
     area.connect_resize(|a, _, _| a.queue_render());
     area
+}
+
+/// GTK lets go of the last picture when the window closes, with whatever
+/// OpenGL context is there. libepoxy looks a function up at its first call and
+/// aborts the app without a context. Where GTK does not draw with OpenGL
+/// itself (no GPU) that first call is that very one: make it now, for nothing.
+fn find_delete_sync() {
+    type Delete = unsafe extern "C" fn(*const libc::c_void);
+    unsafe {
+        let f = libc::dlsym(libc::RTLD_DEFAULT, c"epoxy_glDeleteSync".as_ptr()) as *const Option<Delete>;
+        if let Some(Some(delete)) = f.as_ref() {
+            delete(std::ptr::null());
+        }
+    }
 }
 
 /// The wl_display, null on X11.
