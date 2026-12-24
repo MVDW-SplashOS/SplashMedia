@@ -13,6 +13,7 @@ pub mod prefs;
 pub mod text;
 pub mod video;
 pub mod viewer;
+pub mod access;
 pub mod web;
 pub mod youtube;
 pub mod channel;

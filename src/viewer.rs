@@ -1,6 +1,7 @@
 //! The page with a picture: zoom, turn, and the other pictures of its folder.
 
 use crate::image::{self, Picture, Turn};
+use crate::access::Access;
 use crate::text::{self, Spot, Text};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -37,6 +38,8 @@ mod imp {
         pub from: Cell<((f64, f64), Option<Spot>)>,
         /// the last drag, for text that is known only later: from, to
         pub went: Cell<Option<((f64, f64), (f64, f64))>>,
+        /// told when something else is selected
+        pub access: RefCell<Option<Rc<Access>>>,
     }
 
     #[glib::object_subclass]
@@ -152,6 +155,14 @@ impl Canvas {
     pub fn select(&self, what: Option<(Spot, Spot)>) {
         self.imp().selected.set(what);
         self.queue_draw();
+        let access = self.imp().access.borrow().clone();
+        if let Some(a) = access {
+            a.changed();
+        }
+    }
+
+    pub fn said(&self) -> Option<Text> {
+        self.imp().text.borrow().clone()
     }
 
     /// The place in the picture that is at this place of the widget.
@@ -655,6 +666,7 @@ impl Viewer {
                 }
             });
         };
+        self.canvas.imp().access.replace(Some(Access::new(self)));
         on(copy, |v| v.copy_words());
         on(search, |v| v.done_with(v.with_words(Text::text).map(|t| text::search(&t))));
         on(translate, |v| v.done_with(v.with_words(Text::paragraphs).map(|p| text::translate(&p))));
