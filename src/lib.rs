@@ -10,6 +10,7 @@ pub mod mpv;
 pub mod player;
 pub mod playlists;
 pub mod prefs;
+pub mod text;
 pub mod video;
 pub mod viewer;
 pub mod web;

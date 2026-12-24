@@ -21,6 +21,8 @@ so it plays what mpv plays; the window follows GNOME's design.
   `Music/Playlists`, which other players read too. New ones on YouTube are
   private.
 - **Pictures**: zoom, turn, slideshow, and the other pictures of the folder.
+  **Text in Picture** reads what a picture says, on this computer ([SplashOCR](https://github.com/MVDW-SplashOS/SplashOCR)):
+  select it, copy it, search for it, or translate it in the browser.
   PNG, JPEG, TIFF, SVG and moving GIFs by itself, and what ffmpeg knows:
   WebP, AVIF, HEIC.
 - **Player**: controls that go away by themselves, what comes next beside the
@@ -79,9 +81,11 @@ as it is.
 | `+`, `-`, wheel | closer, further |
 | 0, 1, double click | whole, its own size |
 | R | turn |
+| T | the text in the picture: select it with the pointer |
 | F5 | slideshow |
 | Delete | to the Trash |
-| Ctrl+C | copy |
+| Ctrl+C | copy (what is selected of the text) |
+| Ctrl+A | all the text |
 
 | File | What |
 |------|------|
@@ -92,6 +96,7 @@ as it is.
 | `src/lists.rs` | the page of an album or playlist, adding to playlists |
 | `src/playlists.rs` | the playlist files |
 | `src/viewer.rs`, `src/image.rs` | looking at pictures, reading them |
+| `src/text.rs` | the text in a picture: reading, searching, translating |
 | `src/library.rs` | the files in your folders, and their thumbnails |
 | `src/account.rs` | the YouTube account: recommendations, subscriptions, playlists |
 | `src/youtube.rs` | what YouTube answers: searching, channels, playlists |

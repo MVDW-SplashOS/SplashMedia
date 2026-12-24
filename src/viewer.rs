@@ -1,6 +1,7 @@
 //! The page with a picture: zoom, turn, and the other pictures of its folder.
 
 use crate::image::{self, Picture, Turn};
+use crate::text::{self, Spot, Text};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib, graphene, gsk};
@@ -25,6 +26,11 @@ mod imp {
         pub pan: Cell<(f64, f64)>,
         pub turn: Cell<Turn>,
         pub timer: RefCell<Option<glib::SourceId>>,
+        /// what it says, while that is shown
+        pub text: RefCell<Option<Text>>,
+        pub selected: Cell<Option<(Spot, Spot)>>,
+        /// a drag: where the picture was, and where in the text it began
+        pub from: Cell<((f64, f64), Option<Spot>)>,
     }
 
     #[glib::object_subclass]
@@ -57,6 +63,10 @@ mod imp {
             // from close by, the pixels are what one wants to see
             let filter = if scale * me.scale_factor() as f64 > 4.0 { gsk::ScalingFilter::Nearest } else { gsk::ScalingFilter::Trilinear };
             s.append_scaled_texture(t, filter, &graphene::Rect::new(-w / 2.0, -h / 2.0, w, h));
+            if let Some(text) = &*self.text.borrow() {
+                s.translate(&graphene::Point::new(-w / 2.0, -h / 2.0));
+                me.draw_text(s, text, scale, &graphene::Rect::new(0.0, 0.0, w, h));
+            }
         }
 
         fn size_allocate(&self, w: i32, h: i32, b: i32) {
@@ -72,7 +82,7 @@ glib::wrapper! {
 
 impl Canvas {
     fn new() -> Canvas {
-        glib::Object::builder().property("hexpand", true).property("vexpand", true).property("focusable", true).property("overflow", gtk::Overflow::Hidden).property("accessible-role", gtk::AccessibleRole::Img).build()
+        glib::Object::builder().property("css-classes", ["canvas"].to_value()).property("hexpand", true).property("vexpand", true).property("focusable", true).property("overflow", gtk::Overflow::Hidden).property("accessible-role", gtk::AccessibleRole::Img).build()
     }
 
     pub fn show(&self, p: Option<Picture>) {
@@ -85,6 +95,7 @@ impl Canvas {
         i.pan.set((0.0, 0.0));
         i.turn.set(p.as_ref().map_or(Turn::default(), |p| p.turn));
         i.picture.replace(p);
+        self.show_text(None);
         self.next_frame();
         self.queue_draw();
     }
@@ -104,6 +115,111 @@ impl Canvas {
             c.queue_draw();
             c.next_frame();
         })));
+    }
+
+    /// The picture that is shown now, and how it is held.
+    fn shown(&self) -> Option<(gdk::Texture, Turn)> {
+        let i = self.imp();
+        let p = i.picture.borrow();
+        Some((p.as_ref()?.frames.get(i.frame.get())?.0.clone(), i.turn.get()))
+    }
+
+    /// A picture that moves stands still or goes on.
+    fn hold_still(&self, still: bool) {
+        if let Some(t) = self.imp().timer.take() {
+            t.remove();
+        }
+        if !still {
+            self.next_frame();
+        }
+    }
+
+    pub fn show_text(&self, text: Option<Text>) {
+        self.imp().text.replace(text);
+        self.select(None);
+    }
+
+    pub fn selected(&self) -> Option<(Spot, Spot)> {
+        self.imp().selected.get().filter(|(a, b)| a != b)
+    }
+
+    pub fn select(&self, what: Option<(Spot, Spot)>) {
+        self.imp().selected.set(what);
+        self.queue_draw();
+    }
+
+    /// The place in the picture that is at this place of the widget.
+    pub fn in_picture(&self, x: f64, y: f64) -> [f64; 2] {
+        let i = self.imp();
+        let ((w, h), scale, (px, py)) = (self.size(), self.scale(), i.pan.get());
+        let held = [(x - self.width() as f64 / 2.0 - px) / scale + w / 2.0, (y - self.height() as f64 / 2.0 - py) / scale + h / 2.0];
+        let turn = i.turn.get();
+        text::unturned(held, if turn.quarters % 2 == 1 { (h, w) } else { (w, h) }, turn)
+    }
+
+    /// The other way: where a place of the picture is.
+    pub fn on_screen(&self, p: [f64; 2]) -> (f64, f64) {
+        // (a point and two beside it say how it is held)
+        let o = self.in_picture(0.0, 0.0);
+        let (u, v) = (self.in_picture(1.0, 0.0), self.in_picture(0.0, 1.0));
+        let s = self.scale() * self.scale();
+        let r = [p[0] - o[0], p[1] - o[1]];
+        let along = |a: [f64; 2]| (r[0] * (a[0] - o[0]) + r[1] * (a[1] - o[1])) * s;
+        (along(u), along(v))
+    }
+
+    pub fn picture(&self) -> Option<Picture> {
+        self.imp().picture.borrow().clone()
+    }
+
+    /// Over text it selects, elsewhere it moves the picture.
+    fn drag_from(&self, x: f64, y: f64) {
+        let at = self.in_picture(x, y);
+        let spot = self.imp().text.borrow().as_ref().filter(|t| t.over(at).is_some()).and_then(|t| t.near(at));
+        self.imp().from.set((self.imp().pan.get(), spot));
+        self.select(None);
+    }
+
+    pub fn drag_to(&self, a: (f64, f64), b: (f64, f64)) {
+        match self.imp().from.get() {
+            (_, Some(from)) => {
+                let to = self.imp().text.borrow().as_ref().and_then(|t| t.near(self.in_picture(b.0, b.1)));
+                self.select(to.map(|to| (from, to)));
+            }
+            ((x, y), None) => self.pan_to(x + b.0 - a.0, y + b.1 - a.1),
+        }
+    }
+
+    fn over_text(&self, x: f64, y: f64) -> bool {
+        self.imp().text.borrow().as_ref().is_some_and(|t| t.over(self.in_picture(x, y)).is_some())
+    }
+
+    /// The text stands out: the rest is darker, and the accent colour (the
+    /// widget's own, style.css) is over what is selected.
+    fn draw_text(&self, s: &gtk::Snapshot, text: &Text, scale: f64, whole: &graphene::Rect) {
+        let path = |quads: &[[[f64; 2]; 4]]| {
+            let b = gsk::PathBuilder::new();
+            for q in quads {
+                b.move_to((q[0][0] * scale) as f32, (q[0][1] * scale) as f32);
+                q[1..].iter().for_each(|p| b.line_to((p[0] * scale) as f32, (p[1] * scale) as f32));
+                b.close();
+            }
+            b.to_path()
+        };
+        let lines: Vec<_> = text.lines.iter().map(|l| l.quad).collect();
+        let around = path(&lines);
+        s.push_mask(gsk::MaskMode::InvertedAlpha);
+        s.append_fill(&around, gsk::FillRule::Winding, &gdk::RGBA::BLACK);
+        // round corners
+        let stroke = gsk::Stroke::new(6.0);
+        stroke.set_line_join(gsk::LineJoin::Round);
+        s.append_stroke(&around, &stroke, &gdk::RGBA::BLACK);
+        s.pop();
+        s.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.45), whole);
+        s.pop();
+        if let Some((a, b)) = self.selected() {
+            s.append_fill(&path(&text.marks(a, b)), gsk::FillRule::Winding, &self.color().with_alpha(0.45));
+        }
     }
 
     /// Of the picture as it is held; zero without one.
@@ -213,6 +329,14 @@ pub struct Viewer {
     hide: RefCell<Option<glib::SourceId>>,
     pointer: Cell<(f64, f64)>,
     more: gtk::MenuButton,
+    /// "Text in Picture"
+    pub text: gtk::ToggleButton,
+    pub text_bar: gtk::Revealer,
+    copy_text: gtk::Button,
+    search: gtk::Button,
+    said: RefCell<Option<adw::Toast>>,
+    /// counts what is read: an answer about another picture is late
+    asked: Cell<u32>,
 }
 
 impl Viewer {
@@ -242,12 +366,25 @@ impl Viewer {
         let percent = gtk::Button::builder().label("100%").tooltip_text("Fit, or Its Own Size").css_classes(["flat", "numeric", "percent"]).valign(gtk::Align::Center).build();
         let turn = round("object-rotate-right-symbolic", "Turn (R)");
         let slides = gtk::ToggleButton::builder().icon_name("media-playback-start-symbolic").tooltip_text("Slideshow (F5)").css_classes(["circular", "flat"]).valign(gtk::Align::Center).build();
+        let text = gtk::ToggleButton::builder().icon_name("splash-text-in-picture-symbolic").tooltip_text("Text in Picture (T)").css_classes(["circular", "flat"]).valign(gtk::Align::Center).visible(text::available()).build();
         let fullscreen = round("view-fullscreen-symbolic", "Fullscreen (F)");
         let panel = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass"]).halign(gtk::Align::Center).margin_bottom(12).build();
-        for w in [previous.upcast_ref::<gtk::Widget>(), out.upcast_ref(), percent.upcast_ref(), closer.upcast_ref(), turn.upcast_ref(), slides.upcast_ref(), fullscreen.upcast_ref(), next.upcast_ref()] {
+        for w in [previous.upcast_ref::<gtk::Widget>(), out.upcast_ref(), percent.upcast_ref(), closer.upcast_ref(), turn.upcast_ref(), text.upcast_ref(), slides.upcast_ref(), fullscreen.upcast_ref(), next.upcast_ref()] {
             panel.append(w);
         }
-        let controls = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).reveal_child(true).child(&panel).valign(gtk::Align::End).halign(gtk::Align::Center).build();
+        // above the controls, while text is shown
+        let words = |label: &str, tip: &str| gtk::Button::builder().label(label).tooltip_text(tip).css_classes(["flat"]).valign(gtk::Align::Center).build();
+        let (all, copy_text) = (words("Select All", "Ctrl+A"), words("Copy All", "Ctrl+C"));
+        let (search, translate) = (words("Search", "Search the Web"), words("Translate", "In the Browser"));
+        let with_text = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass", "with-text"]).halign(gtk::Align::Center).margin_bottom(8).build();
+        for b in [&all, &copy_text, &search, &translate] {
+            with_text.append(b);
+        }
+        let text_bar = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).child(&with_text).visible(false).halign(gtk::Align::Center).build();
+        let bars = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        bars.append(&text_bar);
+        bars.append(&panel);
+        let controls = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).reveal_child(true).child(&bars).valign(gtk::Align::End).halign(gtk::Align::Center).build();
 
         let failed = adw::StatusPage::builder().icon_name("image-missing-symbolic").title("This Picture Cannot Be Shown").visible(false).can_target(false).build();
         let busy = gtk::Spinner::builder().width_request(32).height_request(32).halign(gtk::Align::Center).valign(gtk::Align::Center).visible(false).can_target(false).build();
@@ -259,9 +396,10 @@ impl Viewer {
         page.set_child(Some(&over));
 
         let v = Rc::new(Viewer {
-            page, canvas, back, fullscreen, title, percent, slides, files: RefCell::default(), at: Cell::new(0), seconds: Cell::new(5), controls, header, previous, next, failed, busy, ready: RefCell::default(), reading: RefCell::default(), timer: RefCell::default(), hide: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), more,
+            page, canvas, back, fullscreen, title, percent, slides, files: RefCell::default(), at: Cell::new(0), seconds: Cell::new(5), controls, header, previous, next, failed, busy, ready: RefCell::default(), reading: RefCell::default(), timer: RefCell::default(), hide: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), more, text, text_bar, copy_text, search, said: RefCell::default(), asked: Cell::new(0),
         });
         v.wire(&over, &out, &closer, &turn);
+        v.wire_text(&all, &translate);
         v
     }
 
@@ -282,6 +420,7 @@ impl Viewer {
         let n = self.files.borrow().len();
         self.at.set(at.min(n.saturating_sub(1)));
         let at = self.at.get();
+        self.text.set_active(false);
         let Some(path) = self.current() else { return };
         self.title.set_title(&path.file_name().unwrap_or_default().to_string_lossy());
         self.title.set_subtitle(&if n > 1 { format!("{} of {n}", at + 1) } else { String::new() });
@@ -371,6 +510,7 @@ impl Viewer {
     /// Nobody looks at it any longer.
     pub fn leave(&self) {
         self.slides.set_active(false);
+        self.text.set_active(false);
         self.canvas.show(None);
         self.ready.borrow_mut().clear();
         self.files.borrow_mut().clear();
@@ -390,7 +530,8 @@ impl Viewer {
     pub fn poke(self: &Rc<Self>) {
         self.controls.set_reveal_child(true);
         self.header.set_reveal_child(true);
-        self.canvas.set_cursor(None);
+        let (x, y) = self.pointer.get();
+        self.canvas.set_cursor(gdk::Cursor::from_name("text", None).filter(|_| self.canvas.over_text(x, y)).as_ref());
         if let Some(t) = self.hide.take() {
             t.remove();
         }
@@ -399,7 +540,7 @@ impl Viewer {
             let Some(v) = me.upgrade() else { return };
             v.hide.replace(None);
             let over = |w: &gtk::Revealer| w.state_flags().contains(gtk::StateFlags::PRELIGHT);
-            if !v.is_full() || v.more.is_active() || over(&v.controls) || over(&v.header) {
+            if !v.is_full() || v.more.is_active() || v.text.is_active() || over(&v.controls) || over(&v.header) {
                 return;
             }
             v.controls.set_reveal_child(false);
@@ -409,7 +550,124 @@ impl Viewer {
     }
 
     fn say(&self, text: &str) {
-        self.page.add_toast(adw::Toast::builder().title(glib::markup_escape_text(text)).build());
+        // in place of the one before: they would wait for each other
+        let toast = adw::Toast::builder().title(glib::markup_escape_text(text)).build();
+        if let Some(t) = self.said.replace(Some(toast.clone())) {
+            t.dismiss();
+        }
+        self.page.add_toast(toast);
+    }
+
+    // ---- text in the picture
+
+    /// Reads the picture, or goes back to only looking at it.
+    fn text_toggled(self: &Rc<Self>) {
+        self.asked.set(self.asked.get() + 1);
+        let on = self.text.is_active();
+        let shown = self.canvas.shown().filter(|_| on);
+        self.canvas.hold_still(shown.is_some());
+        self.canvas.show_text(None);
+        self.show_bar();
+        let Some((texture, turn)) = shown else {
+            // (it is still being read itself)
+            if on {
+                self.text.set_active(false);
+            }
+            self.busy.set_visible(false);
+            return;
+        };
+        self.slides.set_active(false);
+        self.busy.set_visible(true);
+        self.busy.set_spinning(true);
+        let (me, asked) = (Rc::downgrade(self), self.asked.get());
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(move || text::read(&texture, turn)).await.unwrap_or_else(|_| Err("Reading it failed.".into()));
+            let Some(v) = me.upgrade().filter(|v| v.asked.get() == asked) else { return };
+            v.busy.set_visible(false);
+            v.busy.set_spinning(false);
+            match r {
+                Ok(t) if !t.is_empty() => {
+                    v.canvas.show_text(Some(t));
+                    v.show_bar();
+                }
+                r => {
+                    v.text.set_active(false);
+                    v.say(&r.err().unwrap_or_else(|| "No Text in This Picture".into()));
+                }
+            }
+        });
+    }
+
+    fn show_bar(&self) {
+        let shown = self.canvas.imp().text.borrow().is_some();
+        self.text_bar.set_visible(shown);
+        self.text_bar.set_reveal_child(shown);
+        let some = self.canvas.selected().is_some();
+        self.copy_text.set_label(if some { "Copy" } else { "Copy All" });
+        self.search.set_sensitive(some);
+    }
+
+    pub fn select(&self, what: Option<(Spot, Spot)>) {
+        self.canvas.select(what);
+        self.show_bar();
+    }
+
+    pub fn select_all(&self) {
+        let all = self.canvas.imp().text.borrow().as_ref().and_then(Text::all);
+        self.select(all);
+    }
+
+    /// What is selected, or else all of it.
+    fn with_words<T>(&self, f: impl Fn(&Text, Spot, Spot) -> T) -> Option<T> {
+        let text = self.canvas.imp().text.borrow();
+        let text = text.as_ref()?;
+        let (a, b) = self.canvas.selected().or_else(|| text.all())?;
+        Some(f(text, a, b))
+    }
+
+    fn copy_words(&self) {
+        if let Some(t) = self.with_words(Text::text) {
+            self.page.clipboard().set_text(&t);
+            self.say("Text Copied");
+        }
+    }
+
+    fn done_with(&self, r: Option<Result<(), String>>) {
+        if let Some(Err(e)) = r {
+            self.say(&e);
+        }
+    }
+
+    fn wire_text(self: &Rc<Self>, all: &gtk::Button, translate: &gtk::Button) {
+        let me = Rc::downgrade(self);
+        self.text.connect_toggled(move |_| {
+            if let Some(v) = me.upgrade() {
+                v.text_toggled();
+            }
+        });
+        let on = |b: &gtk::Button, f: fn(&Rc<Viewer>)| {
+            let me = Rc::downgrade(self);
+            b.connect_clicked(move |_| {
+                if let Some(v) = me.upgrade() {
+                    f(&v);
+                }
+            });
+        };
+        on(all, |v| v.select_all());
+        on(&self.copy_text, |v| v.copy_words());
+        on(&self.search, |v| v.done_with(v.with_words(Text::text).map(|t| text::search(&t))));
+        on(translate, |v| v.done_with(v.with_words(Text::paragraphs).map(|p| text::translate(&p))));
+    }
+
+    /// Escape: first what is selected goes, then the text.
+    pub fn leave_text(&self) -> bool {
+        let on = self.text.is_active();
+        if self.canvas.selected().is_some() {
+            self.select(None);
+        } else {
+            self.text.set_active(false);
+        }
+        on
     }
 
     fn middle(&self, x: f64, y: f64) -> (f64, f64) {
@@ -467,6 +725,9 @@ impl Viewer {
     }
 
     fn copy(&self) {
+        if self.canvas.selected().is_some() {
+            return self.copy_words();
+        }
         let t = self.canvas.imp().picture.borrow().as_ref().map(|p| p.frames[0].0.clone());
         if let (Some(t), Some(path)) = (t, self.current()) {
             // the file for Files, the picture for an editor
@@ -501,6 +762,7 @@ impl Viewer {
                 self.canvas.turn(1);
                 self.show_percent();
             }
+            gdk::Key::t if self.text.is_visible() => self.text.set_active(!self.text.is_active()),
             gdk::Key::F5 => self.slides.set_active(!self.slides.is_active()),
             gdk::Key::Delete => self.trash(),
             _ => return false,
@@ -532,6 +794,9 @@ impl Viewer {
             let playing = b.is_active();
             b.set_icon_name(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" });
             if let Some(v) = me.upgrade() {
+                if playing {
+                    v.text.set_active(false);
+                }
                 v.next_slide();
             }
         });
@@ -610,25 +875,27 @@ impl Viewer {
         self.canvas.add_controller(pinch);
 
         let drag = gtk::GestureDrag::new();
-        let from = Rc::new(Cell::new((0.0, 0.0)));
-        let (me, f) = (Rc::downgrade(self), from.clone());
-        drag.connect_drag_begin(move |_, _, _| {
+        let me = Rc::downgrade(self);
+        drag.connect_drag_begin(move |_, x, y| {
             if let Some(v) = me.upgrade() {
-                f.set(v.canvas.imp().pan.get());
+                v.canvas.drag_from(x, y);
+                v.show_bar();
                 v.canvas.grab_focus();
             }
         });
         let me = Rc::downgrade(self);
-        drag.connect_drag_update(move |_, dx, dy| {
+        drag.connect_drag_update(move |g, dx, dy| {
             if let Some(v) = me.upgrade() {
-                v.canvas.pan_to(from.get().0 + dx, from.get().1 + dy);
+                let (x, y) = g.start_point().unwrap_or_default();
+                v.canvas.drag_to((x, y), (x + dx, y + dy));
+                v.show_bar();
             }
         });
         let me = Rc::downgrade(self);
         drag.connect_drag_end(move |g, dx, dy| {
             // a finger over a whole picture: the next one
             let touch = g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
-            if let Some(v) = me.upgrade().filter(|v| touch && v.canvas.fits() && dx.abs() > 80.0 && dx.abs() > dy.abs() * 2.0) {
+            if let Some(v) = me.upgrade().filter(|v| touch && v.canvas.imp().from.get().1.is_none() && v.canvas.fits() && dx.abs() > 80.0 && dx.abs() > dy.abs() * 2.0) {
                 v.step(if dx < 0.0 { 1 } else { -1 });
             }
         });
@@ -637,8 +904,14 @@ impl Viewer {
         let click = gtk::GestureClick::new();
         let me = Rc::downgrade(self);
         click.connect_released(move |_, n, x, y| {
-            if let Some(v) = me.upgrade().filter(|_| n == 2) {
-                v.fit_or_full(v.middle(x, y));
+            let Some(v) = me.upgrade().filter(|_| n > 1) else { return };
+            // twice a word, three times its line
+            let at = v.canvas.in_picture(x, y);
+            let part = v.canvas.imp().text.borrow().as_ref().and_then(|t| if n == 2 { t.word(at) } else { t.line(at) });
+            match part {
+                Some(p) => v.select(Some(p)),
+                None if n == 2 => v.fit_or_full(v.middle(x, y)),
+                None => {}
             }
         });
         self.canvas.add_controller(click);

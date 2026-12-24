@@ -641,7 +641,16 @@ dependencies = [
  "libadwaita",
  "libc",
  "serde_json",
+ "splash-ocr-client",
  "splash-ui",
+]
+
+[[package]]
+name = "splash-ocr-client"
+version = "0.1.0"
+source = "git+https://github.com/MVDW-SplashOS/SplashOCR#c1e4ebb85de582c8fad2c1168c58e7c748b1d33d"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

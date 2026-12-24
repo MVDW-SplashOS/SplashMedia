@@ -6,10 +6,38 @@ use common::*;
 const NONE: gdk::ModifierType = gdk::ModifierType::empty();
 const CTRL: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK;
 
+fn key_escape(page: &impl IsA<gtk::Widget>) {
+    assert!(press(page, gdk::Key::Escape, NONE));
+}
+
 fn main() {
     // GTK asks the file manager itself, not the portal
     std::env::set_var("GDK_DEBUG", "no-portals");
     let s = stage();
+    // a reader of text that always says the same, slowly, and a browser that
+    // writes down what it is asked
+    let bin = s.home.join("reader");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = |name: &str, text: &str| {
+        let f = bin.join(name);
+        std::fs::write(&f, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        f
+    };
+    let line = |t: &str, y: u32| {
+        let n = t.chars().count() as f64;
+        let at: Vec<f64> = (0..n as u32).map(|i| (i as f64 + 0.5) / n).collect();
+        format!(r#"{{"quad": [[400, {y}], [1200, {y}], [1200, {}], [400, {}]], "text": "{t}", "at": {at:?}, "sure": 1}}"#, y + 100, y + 100)
+    };
+    let says_this = s.home.join("says.json");
+    std::fs::write(&says_this, format!(r#"{{"width": 1600, "height": 1000, "lines": [{}, {}]}}"#, line("two words", 200), line("and more", 320))).unwrap();
+    std::env::set_var("SPLASH_OCR", script("ocr", &format!("head -c 200 | head -5 > {0}/asked; cat > /dev/null; sleep 0.3; cat {0}/says.json", s.home.display())));
+    let surf = script("surf", &format!("printf '%s' \"$1\" > {0}/surf.part; mv {0}/surf.part {0}/surf-asked", s.home.display()));
+    let apps = s.home.join(".data/applications");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(apps.join("com.splashos.Surf.desktop"), format!("[Desktop Entry]\nType=Application\nName=Surf\nExec={} %U\nMimeType=x-scheme-handler/https;\n", surf.display())).unwrap();
+    std::fs::create_dir_all(s.home.join(".config")).unwrap();
+    std::fs::write(s.home.join(".config/mimeapps.list"), "[Default Applications]\nx-scheme-handler/https=com.splashos.Surf.desktop\n").unwrap();
     let kwin = s.manager();
     let w = s.window();
     let (p, m, v) = (w.player.clone(), w.home.clone(), w.viewer.clone());
@@ -93,6 +121,95 @@ fn main() {
     assert!(v.slides.is_active());
     key(gdk::Key::F5);
     assert!(!press(&v.page, gdk::Key::x, NONE) && !press(&v.page, gdk::Key::o, CTRL));
+
+    // -- the text in it
+    assert!(v.text.is_visible());
+    v.canvas.show(v.canvas.picture());
+    assert_eq!(v.canvas.size(), (1600.0, 1000.0));
+    let bar = |label: &str| every::<gtk::Button>(&v.text_bar).into_iter().find(|b| b.label().is_some_and(|l| l == label)).unwrap_or_else(|| panic!("{label}"));
+    let clip = || {
+        let got: Rc<RefCell<Option<String>>> = Rc::default();
+        let g = got.clone();
+        v.page.clipboard().read_text_async(gio::Cancellable::NONE, move |t| {
+            g.replace(Some(t.ok().flatten().unwrap_or_default().into()));
+        });
+        until("the clipboard", || got.borrow().is_some());
+        let t = got.take();
+        t.unwrap()
+    };
+    let there = |x: f64, y: f64| v.canvas.on_screen([x, y]);
+    let drag = |a: (f64, f64), b: (f64, f64)| {
+        let g = v.canvas.observe_controllers();
+        let g = (0..g.n_items()).find_map(|i| g.item(i).and_downcast::<gtk::GestureDrag>()).unwrap();
+        g.emit_by_name::<()>("drag-begin", &[&a.0, &a.1]);
+        v.canvas.drag_to(a, b);
+        v.select(v.canvas.selected());
+    };
+    key(gdk::Key::t);
+    assert!(v.text.is_active() && !v.text_bar.is_visible());
+    until("it is read", || v.text_bar.is_visible());
+    assert!(std::fs::read_to_string(s.home.join("asked")).unwrap().starts_with("P7\nWIDTH 1600\nHEIGHT 1000\nDEPTH 4\n"));
+    assert!(!bar("Search").is_sensitive());
+    settle(300);
+    shot(&w.window, "text");
+    // from the second word to the next line, and only as much of it
+    let (from, to) = (there(400.0 + 800.0 / 9.0 * 4.1, 250.0), there(690.0, 370.0));
+    drag(from, to);
+    settle(300);
+    shot(&w.window, "text-selected");
+    bar("Copy").emit_clicked();
+    assert_eq!(clip(), "words\nand");
+    // as it was held, turned and closer
+    for _ in 0..3 {
+        key(gdk::Key::r);
+        key(gdk::Key::plus);
+        drag(there(400.0 + 800.0 / 9.0 * 4.1, 250.0), there(690.0, 370.0));
+        assert!(press(&v.page, gdk::Key::c, CTRL));
+        assert_eq!(clip(), "words\nand");
+    }
+    key(gdk::Key::r);
+    key(gdk::Key::_0);
+    // twice a word, three times the line
+    let at = there(450.0, 250.0);
+    touch::<gtk::GestureClick>(&v.canvas, "released", &[&2i32, &at.0, &at.1]);
+    assert!(v.canvas.fits());
+    bar("Search").emit_clicked();
+    let asked = || std::fs::read_to_string(s.home.join("surf-asked")).unwrap_or_default();
+    until("the search", || asked() == "--search=two");
+    touch::<gtk::GestureClick>(&v.canvas, "released", &[&3i32, &at.0, &at.1]);
+    bar("Copy").emit_clicked();
+    assert_eq!(clip(), "two words");
+    // beside the text it moves the picture, and nothing is selected
+    drag((3.0, 3.0), (30.0, 30.0));
+    assert!(v.canvas.selected().is_none());
+    assert!(press(&v.page, gdk::Key::a, CTRL));
+    bar("Copy").emit_clicked();
+    assert_eq!(clip(), "two words\nand more");
+    bar("Translate").emit_clicked();
+    until("the page to translate", || asked().contains("/splash-ocr/text-"));
+    let page_file = PathBuf::from(asked().trim_start_matches("file://"));
+    assert!(std::fs::read_to_string(&page_file).unwrap().contains("<p dir=\"auto\">two words and more</p>"));
+    std::fs::remove_file(page_file).unwrap();
+    // Escape: the selection, the text, and only then the picture
+    key_escape(&v.page);
+    assert!(v.canvas.selected().is_none() && v.text_bar.is_visible());
+    key_escape(&v.page);
+    assert!(!v.text.is_active() && !v.text_bar.is_visible() && page() == "viewer");
+    // gone on before it was read
+    key(gdk::Key::t);
+    key(gdk::Key::Right);
+    key(gdk::Key::Left);
+    settle(700);
+    assert!(!v.text.is_active() && !v.text_bar.is_visible());
+    until("back again", || v.canvas.size() == (1600.0, 1000.0));
+    // nothing there, and a reader that fails
+    std::fs::write(&says_this, r#"{"width": 1, "height": 1, "lines": []}"#).unwrap();
+    key(gdk::Key::t);
+    until("no text", || says_it("No Text in This Picture") && !v.text.is_active());
+    std::fs::write(&says_this, "no").unwrap();
+    key(gdk::Key::t);
+    until("another answer", || says_it("splash-ocr gave another kind of answer.") && !v.text.is_active());
+
     // a mirrored picture, and one that moves
     key(gdk::Key::Right);
     until("the one that moves", || v.canvas.size() == (320.0, 240.0));
