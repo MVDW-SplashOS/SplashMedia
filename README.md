@@ -21,8 +21,9 @@ so it plays what mpv plays; the window follows GNOME's design.
   `Music/Playlists`, which other players read too. New ones on YouTube are
   private.
 - **Pictures**: zoom, turn, slideshow, and the other pictures of the folder.
-  **Text in Picture** reads what a picture says, on this computer ([SplashOCR](https://github.com/MVDW-SplashOS/SplashOCR)):
-  select it, copy it, search for it, or translate it in the browser.
+  Text in a picture is selected as any other, by dragging over it: copy it,
+  search for it, or translate it in the browser. [SplashOCR](https://github.com/MVDW-SplashOS/SplashOCR)
+  reads the picture that is shown, on this computer.
   PNG, JPEG, TIFF, SVG and moving GIFs by itself, and what ffmpeg knows:
   WebP, AVIF, HEIC.
 - **Player**: controls that go away by themselves, what comes next beside the
@@ -81,11 +82,10 @@ as it is.
 | `+`, `-`, wheel | closer, further |
 | 0, 1, double click | whole, its own size |
 | R | turn |
-| T | the text in the picture: select it with the pointer |
 | F5 | slideshow |
 | Delete | to the Trash |
-| Ctrl+C | copy (what is selected of the text) |
-| Ctrl+A | all the text |
+| Ctrl+C | copy: the text that is selected, or the picture |
+| Ctrl+A | all the text in the picture |
 
 | File | What |
 |------|------|

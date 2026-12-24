@@ -53,23 +53,6 @@ thread_local! {
 pub fn startup(app: &adw::Application) {
     ui::style(include_str!("style.css"));
     ui::about!(app, APP_ID, "Media");
-    icons();
-}
-
-/// The app's own icons, also when it is not installed: in a folder of the cache.
-pub fn icons() {
-    const TEXT: &str = include_str!("../data/icons/splash-text-in-picture-symbolic.svg");
-    let dir = glib::user_cache_dir().join("splash-media/icons");
-    let file = dir.join("hicolor/scalable/actions/splash-text-in-picture-symbolic.svg");
-    if std::fs::read_to_string(&file).ok().as_deref() != Some(TEXT) {
-        let _ = file.parent().map(std::fs::create_dir_all);
-        if let Err(e) = std::fs::write(&file, TEXT) {
-            eprintln!("splash-media: {}: {e}", file.display());
-        }
-    }
-    if let Some(d) = gdk::Display::default() {
-        gtk::IconTheme::for_display(&d).add_search_path(&dir);
-    }
 }
 
 /// The one window; made when there is none.
@@ -616,7 +599,7 @@ impl Window {
                 let _ = v.page.activate_action("viewer.copy", None);
                 return glib::Propagation::Stop;
             }
-            if mods.contains(gdk::ModifierType::CONTROL_MASK) && key.to_lower() == gdk::Key::a && v.text.is_active() {
+            if mods.contains(gdk::ModifierType::CONTROL_MASK) && key.to_lower() == gdk::Key::a {
                 v.select_all();
                 return glib::Propagation::Stop;
             }

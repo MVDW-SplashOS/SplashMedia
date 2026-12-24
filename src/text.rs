@@ -43,8 +43,8 @@ fn held(pixels: &[u8], (w, h): (usize, usize), turn: Turn) -> (usize, usize, Vec
 }
 
 /// What the picture says, held like this; the places are the picture's own.
-/// For a thread.
-pub fn read(t: &gdk::Texture, turn: Turn) -> Result<Text, String> {
+/// For a thread; it stops when the picture is not `wanted` any longer.
+pub fn read(t: &gdk::Texture, turn: Turn, wanted: impl Fn() -> bool + Sync) -> Result<Text, String> {
     let (w, h) = (t.width() as usize, t.height() as usize);
     let mut d = gdk::TextureDownloader::new(t);
     d.set_format(gdk::MemoryFormat::R8g8b8a8);
@@ -52,7 +52,7 @@ pub fn read(t: &gdk::Texture, turn: Turn) -> Result<Text, String> {
     let pixels: Vec<u8> = if stride == w * 4 { bytes.to_vec() } else { bytes.chunks(stride).take(h).flat_map(|r| &r[..w * 4]).copied().collect() };
     drop(bytes);
     let (tw, th, pixels) = held(&pixels, (w, h), turn);
-    let mut text = ocr::read(&ocr::picture(tw as u32, th as u32, &pixels))?;
+    let mut text = ocr::read_while(&ocr::picture(tw as u32, th as u32, &pixels), wanted)?;
     for p in text.lines.iter_mut().flat_map(|l| &mut l.quad) {
         *p = unturned(*p, (w as f64, h as f64), turn);
     }

@@ -2,6 +2,7 @@
 
 mod common;
 use common::*;
+use gtk::subclass::prelude::ObjectSubclassIsExt;
 
 const NONE: gdk::ModifierType = gdk::ModifierType::empty();
 const CTRL: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK;
@@ -123,8 +124,9 @@ fn main() {
     assert!(!press(&v.page, gdk::Key::x, NONE) && !press(&v.page, gdk::Key::o, CTRL));
 
     // -- the text in it
-    assert!(v.text.is_visible());
-    v.canvas.show(v.canvas.picture());
+    // (as it was when it came: by now it is turned)
+    key(gdk::Key::Right);
+    key(gdk::Key::Left);
     assert_eq!(v.canvas.size(), (1600.0, 1000.0));
     let bar = |label: &str| every::<gtk::Button>(&v.text_bar).into_iter().find(|b| b.label().is_some_and(|l| l == label)).unwrap_or_else(|| panic!("{label}"));
     let clip = || {
@@ -145,13 +147,12 @@ fn main() {
         v.canvas.drag_to(a, b);
         v.select(v.canvas.selected());
     };
-    key(gdk::Key::t);
-    assert!(v.text.is_active() && !v.text_bar.is_visible());
-    until("it is read", || v.text_bar.is_visible());
+    // by itself: nothing to press, and nothing to see of it
+    let known = || v.canvas.imp().text.borrow().is_some();
+    assert!(!known());
+    until("it is read", known);
     assert!(std::fs::read_to_string(s.home.join("asked")).unwrap().starts_with("P7\nWIDTH 1600\nHEIGHT 1000\nDEPTH 4\n"));
-    assert!(!bar("Search").is_sensitive());
-    settle(300);
-    shot(&w.window, "text");
+    assert!(!v.text_bar.is_visible() && v.canvas.selected().is_none());
     // from the second word to the next line, and only as much of it
     let (from, to) = (there(400.0 + 800.0 / 9.0 * 4.1, 250.0), there(690.0, 370.0));
     drag(from, to);
@@ -190,25 +191,30 @@ fn main() {
     let page_file = PathBuf::from(asked().trim_start_matches("file://"));
     assert!(std::fs::read_to_string(&page_file).unwrap().contains("<p dir=\"auto\">two words and more</p>"));
     std::fs::remove_file(page_file).unwrap();
-    // Escape: the selection, the text, and only then the picture
+    // Escape: the selection, and only then the picture
     key_escape(&v.page);
-    assert!(v.canvas.selected().is_none() && v.text_bar.is_visible());
-    key_escape(&v.page);
-    assert!(!v.text.is_active() && !v.text_bar.is_visible() && page() == "viewer");
-    // gone on before it was read
-    key(gdk::Key::t);
+    assert!(v.canvas.selected().is_none() && !v.text_bar.is_visible() && page() == "viewer");
+    // gone on before it was read, and a drag that is over before it is
     key(gdk::Key::Right);
     key(gdk::Key::Left);
-    settle(700);
-    assert!(!v.text.is_active() && !v.text_bar.is_visible());
     until("back again", || v.canvas.size() == (1600.0, 1000.0));
-    // nothing there, and a reader that fails
-    std::fs::write(&says_this, r#"{"width": 1, "height": 1, "lines": []}"#).unwrap();
-    key(gdk::Key::t);
-    until("no text", || says_it("No Text in This Picture") && !v.text.is_active());
-    std::fs::write(&says_this, "no").unwrap();
-    key(gdk::Key::t);
-    until("another answer", || says_it("splash-ocr gave another kind of answer.") && !v.text.is_active());
+    assert!(!known());
+    drag(there(400.0 + 800.0 / 9.0 * 4.1, 250.0), there(690.0, 370.0));
+    assert!(v.canvas.selected().is_none() && !known());
+    until("what the drag was over", || v.text_bar.is_visible());
+    bar("Copy").emit_clicked();
+    assert_eq!(clip(), "words\nand");
+    // nothing there, and a reader that fails: nobody hears of it
+    for says in [r#"{"width": 1, "height": 1, "lines": []}"#, "no"] {
+        std::fs::write(&says_this, says).unwrap();
+        std::fs::remove_file(s.home.join("asked")).unwrap();
+        key(gdk::Key::Right);
+        key(gdk::Key::Left);
+        until("it is asked", || s.home.join("asked").exists());
+        settle(700);
+        drag(there(500.0, 250.0), there(690.0, 370.0));
+        assert!(!known() && !v.text_bar.is_visible() && !says_it("No Text") && !says_it("splash-ocr"));
+    }
 
     // a mirrored picture, and one that moves
     key(gdk::Key::Right);

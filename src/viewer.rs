@@ -8,9 +8,13 @@ use gtk::{gdk, gio, glib, graphene, gsk};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Full screen: the controls go after this.
+/// How long a picture is looked at before its text is read.
+const LOOK: Duration = Duration::from_millis(400);
 const AWAY: Duration = Duration::from_millis(2500);
 const CLOSEST: f64 = 20.0;
 
@@ -26,11 +30,13 @@ mod imp {
         pub pan: Cell<(f64, f64)>,
         pub turn: Cell<Turn>,
         pub timer: RefCell<Option<glib::SourceId>>,
-        /// what it says, while that is shown
+        /// what it says, once that is known
         pub text: RefCell<Option<Text>>,
         pub selected: Cell<Option<(Spot, Spot)>>,
         /// a drag: where the picture was, and where in the text it began
         pub from: Cell<((f64, f64), Option<Spot>)>,
+        /// the last drag, for text that is known only later: from, to
+        pub went: Cell<Option<((f64, f64), (f64, f64))>>,
     }
 
     #[glib::object_subclass]
@@ -65,7 +71,7 @@ mod imp {
             s.append_scaled_texture(t, filter, &graphene::Rect::new(-w / 2.0, -h / 2.0, w, h));
             if let Some(text) = &*self.text.borrow() {
                 s.translate(&graphene::Point::new(-w / 2.0, -h / 2.0));
-                me.draw_text(s, text, scale, &graphene::Rect::new(0.0, 0.0, w, h));
+                me.draw_text(s, text, scale);
             }
         }
 
@@ -124,19 +130,19 @@ impl Canvas {
         Some((p.as_ref()?.frames.get(i.frame.get())?.0.clone(), i.turn.get()))
     }
 
-    /// A picture that moves stands still or goes on.
-    fn hold_still(&self, still: bool) {
-        if let Some(t) = self.imp().timer.take() {
-            t.remove();
-        }
-        if !still {
-            self.next_frame();
-        }
-    }
-
+    /// What the picture says. A drag over it may have been before that was known.
     pub fn show_text(&self, text: Option<Text>) {
-        self.imp().text.replace(text);
+        let i = self.imp();
+        let known = text.is_some();
+        i.text.replace(text);
         self.select(None);
+        let went = i.went.take().filter(|(a, b)| known && self.fits() && (a.0 - b.0).hypot(a.1 - b.1) > 3.0);
+        if let Some((a, b)) = went {
+            self.drag_from(a.0, a.1);
+            if i.from.get().1.is_some() {
+                self.drag_to(a, b);
+            }
+        }
     }
 
     pub fn selected(&self) -> Option<(Spot, Spot)> {
@@ -177,10 +183,12 @@ impl Canvas {
         let at = self.in_picture(x, y);
         let spot = self.imp().text.borrow().as_ref().filter(|t| t.over(at).is_some()).and_then(|t| t.near(at));
         self.imp().from.set((self.imp().pan.get(), spot));
+        self.imp().went.set(None);
         self.select(None);
     }
 
     pub fn drag_to(&self, a: (f64, f64), b: (f64, f64)) {
+        self.imp().went.set(Some((a, b)));
         match self.imp().from.get() {
             (_, Some(from)) => {
                 let to = self.imp().text.borrow().as_ref().and_then(|t| t.near(self.in_picture(b.0, b.1)));
@@ -194,9 +202,9 @@ impl Canvas {
         self.imp().text.borrow().as_ref().is_some_and(|t| t.over(self.in_picture(x, y)).is_some())
     }
 
-    /// The text stands out: the rest is darker, and the accent colour (the
-    /// widget's own, style.css) is over what is selected.
-    fn draw_text(&self, s: &gtk::Snapshot, text: &Text, scale: f64, whole: &graphene::Rect) {
+    /// The accent colour (the widget's own, style.css) is over what is
+    /// selected.
+    fn draw_text(&self, s: &gtk::Snapshot, text: &Text, scale: f64) {
         let path = |quads: &[[[f64; 2]; 4]]| {
             let b = gsk::PathBuilder::new();
             for q in quads {
@@ -206,17 +214,6 @@ impl Canvas {
             }
             b.to_path()
         };
-        let lines: Vec<_> = text.lines.iter().map(|l| l.quad).collect();
-        let around = path(&lines);
-        s.push_mask(gsk::MaskMode::InvertedAlpha);
-        s.append_fill(&around, gsk::FillRule::Winding, &gdk::RGBA::BLACK);
-        // round corners
-        let stroke = gsk::Stroke::new(6.0);
-        stroke.set_line_join(gsk::LineJoin::Round);
-        s.append_stroke(&around, &stroke, &gdk::RGBA::BLACK);
-        s.pop();
-        s.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.45), whole);
-        s.pop();
         if let Some((a, b)) = self.selected() {
             s.append_fill(&path(&text.marks(a, b)), gsk::FillRule::Winding, &self.color().with_alpha(0.45));
         }
@@ -330,13 +327,12 @@ pub struct Viewer {
     pointer: Cell<(f64, f64)>,
     more: gtk::MenuButton,
     /// "Text in Picture"
-    pub text: gtk::ToggleButton,
     pub text_bar: gtk::Revealer,
-    copy_text: gtk::Button,
-    search: gtk::Button,
+    /// a picture just came: its text is read when it stays
+    look: RefCell<Option<glib::SourceId>>,
+    /// false: what is being read is not shown any longer
+    wanted: RefCell<Arc<AtomicBool>>,
     said: RefCell<Option<adw::Toast>>,
-    /// counts what is read: an answer about another picture is late
-    asked: Cell<u32>,
 }
 
 impl Viewer {
@@ -366,18 +362,17 @@ impl Viewer {
         let percent = gtk::Button::builder().label("100%").tooltip_text("Fit, or Its Own Size").css_classes(["flat", "numeric", "percent"]).valign(gtk::Align::Center).build();
         let turn = round("object-rotate-right-symbolic", "Turn (R)");
         let slides = gtk::ToggleButton::builder().icon_name("media-playback-start-symbolic").tooltip_text("Slideshow (F5)").css_classes(["circular", "flat"]).valign(gtk::Align::Center).build();
-        let text = gtk::ToggleButton::builder().icon_name("splash-text-in-picture-symbolic").tooltip_text("Text in Picture (T)").css_classes(["circular", "flat"]).valign(gtk::Align::Center).visible(text::available()).build();
         let fullscreen = round("view-fullscreen-symbolic", "Fullscreen (F)");
         let panel = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass"]).halign(gtk::Align::Center).margin_bottom(12).build();
-        for w in [previous.upcast_ref::<gtk::Widget>(), out.upcast_ref(), percent.upcast_ref(), closer.upcast_ref(), turn.upcast_ref(), text.upcast_ref(), slides.upcast_ref(), fullscreen.upcast_ref(), next.upcast_ref()] {
+        for w in [previous.upcast_ref::<gtk::Widget>(), out.upcast_ref(), percent.upcast_ref(), closer.upcast_ref(), turn.upcast_ref(), slides.upcast_ref(), fullscreen.upcast_ref(), next.upcast_ref()] {
             panel.append(w);
         }
-        // above the controls, while text is shown
+        // above the controls, while text is selected
         let words = |label: &str, tip: &str| gtk::Button::builder().label(label).tooltip_text(tip).css_classes(["flat"]).valign(gtk::Align::Center).build();
-        let (all, copy_text) = (words("Select All", "Ctrl+A"), words("Copy All", "Ctrl+C"));
+        let copy = words("Copy", "Ctrl+C");
         let (search, translate) = (words("Search", "Search the Web"), words("Translate", "In the Browser"));
         let with_text = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass", "with-text"]).halign(gtk::Align::Center).margin_bottom(8).build();
-        for b in [&all, &copy_text, &search, &translate] {
+        for b in [&copy, &search, &translate] {
             with_text.append(b);
         }
         let text_bar = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).child(&with_text).visible(false).halign(gtk::Align::Center).build();
@@ -396,10 +391,10 @@ impl Viewer {
         page.set_child(Some(&over));
 
         let v = Rc::new(Viewer {
-            page, canvas, back, fullscreen, title, percent, slides, files: RefCell::default(), at: Cell::new(0), seconds: Cell::new(5), controls, header, previous, next, failed, busy, ready: RefCell::default(), reading: RefCell::default(), timer: RefCell::default(), hide: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), more, text, text_bar, copy_text, search, said: RefCell::default(), asked: Cell::new(0),
+            page, canvas, back, fullscreen, title, percent, slides, files: RefCell::default(), at: Cell::new(0), seconds: Cell::new(5), controls, header, previous, next, failed, busy, ready: RefCell::default(), reading: RefCell::default(), timer: RefCell::default(), hide: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), more, text_bar, said: RefCell::default(), look: RefCell::default(), wanted: RefCell::default(),
         });
         v.wire(&over, &out, &closer, &turn);
-        v.wire_text(&all, &translate);
+        v.wire_text(&copy, &search, &translate);
         v
     }
 
@@ -420,7 +415,7 @@ impl Viewer {
         let n = self.files.borrow().len();
         self.at.set(at.min(n.saturating_sub(1)));
         let at = self.at.get();
-        self.text.set_active(false);
+        self.forget_text();
         let Some(path) = self.current() else { return };
         self.title.set_title(&path.file_name().unwrap_or_default().to_string_lossy());
         self.title.set_subtitle(&if n > 1 { format!("{} of {n}", at + 1) } else { String::new() });
@@ -461,14 +456,17 @@ impl Viewer {
         });
     }
 
-    fn show_ready(&self) {
+    fn show_ready(self: &Rc<Self>) {
         let path = self.current();
         let r = self.ready.borrow().iter().find(|(p, _)| Some(p) == path.as_ref()).map(|(_, r)| r.clone());
         self.busy.set_visible(r.is_none());
         self.busy.set_spinning(r.is_none());
         self.failed.set_visible(matches!(r, Some(Err(_))));
         match r {
-            Some(Ok(p)) => self.canvas.show(Some(p)),
+            Some(Ok(p)) => {
+                self.canvas.show(Some(p));
+                self.look_for_text();
+            }
             Some(Err(e)) => {
                 self.failed.set_description(Some(&glib::markup_escape_text(&e)));
                 self.canvas.show(None);
@@ -510,11 +508,11 @@ impl Viewer {
     /// Nobody looks at it any longer.
     pub fn leave(&self) {
         self.slides.set_active(false);
-        self.text.set_active(false);
+        self.forget_text();
         self.canvas.show(None);
         self.ready.borrow_mut().clear();
         self.files.borrow_mut().clear();
-        for t in [&self.timer, &self.hide] {
+        for t in [&self.timer, &self.hide, &self.look] {
             if let Some(t) = t.take() {
                 t.remove();
             }
@@ -540,7 +538,7 @@ impl Viewer {
             let Some(v) = me.upgrade() else { return };
             v.hide.replace(None);
             let over = |w: &gtk::Revealer| w.state_flags().contains(gtk::StateFlags::PRELIGHT);
-            if !v.is_full() || v.more.is_active() || v.text.is_active() || over(&v.controls) || over(&v.header) {
+            if !v.is_full() || v.more.is_active() || v.canvas.selected().is_some() || over(&v.controls) || over(&v.header) {
                 return;
             }
             v.controls.set_reveal_child(false);
@@ -560,51 +558,64 @@ impl Viewer {
 
     // ---- text in the picture
 
-    /// Reads the picture, or goes back to only looking at it.
-    fn text_toggled(self: &Rc<Self>) {
-        self.asked.set(self.asked.get() + 1);
-        let on = self.text.is_active();
-        let shown = self.canvas.shown().filter(|_| on);
-        self.canvas.hold_still(shown.is_some());
+    /// Reads a picture that is looked at for a moment, so that its text can be
+    /// selected like any other. Not what goes by or moves.
+    fn look_for_text(self: &Rc<Self>) {
+        if let Some(t) = self.look.take() {
+            t.remove();
+        }
+        let still = self.canvas.imp().picture.borrow().as_ref().is_some_and(|p| p.frames.len() == 1);
+        if !still || self.slides.is_active() || !text::available() || self.canvas.imp().text.borrow().is_some() {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        self.look.replace(Some(glib::timeout_add_local_once(LOOK, move || {
+            if let Some(v) = me.upgrade() {
+                v.look.replace(None);
+                v.find_text();
+            }
+        })));
+    }
+
+    /// Another picture.
+    fn forget_text(&self) {
+        if let Some(t) = self.look.take() {
+            t.remove();
+        }
+        self.wanted.borrow().store(false, Relaxed);
         self.canvas.show_text(None);
         self.show_bar();
-        let Some((texture, turn)) = shown else {
-            // (it is still being read itself)
-            if on {
-                self.text.set_active(false);
-            }
-            self.busy.set_visible(false);
-            return;
-        };
-        self.slides.set_active(false);
-        self.busy.set_visible(true);
-        self.busy.set_spinning(true);
-        let (me, asked) = (Rc::downgrade(self), self.asked.get());
+    }
+
+    /// Nobody has to know of this: a picture without text, or one that cannot
+    /// be read, is a picture as any other.
+    fn find_text(self: &Rc<Self>) {
+        let Some((texture, turn)) = self.canvas.shown() else { return };
+        let wanted = Arc::new(AtomicBool::new(true));
+        self.wanted.replace(wanted.clone());
+        let (me, w) = (Rc::downgrade(self), wanted.clone());
         glib::spawn_future_local(async move {
-            let r = gio::spawn_blocking(move || text::read(&texture, turn)).await.unwrap_or_else(|_| Err("Reading it failed.".into()));
-            let Some(v) = me.upgrade().filter(|v| v.asked.get() == asked) else { return };
-            v.busy.set_visible(false);
-            v.busy.set_spinning(false);
+            let r = gio::spawn_blocking(move || text::read(&texture, turn, || w.load(Relaxed))).await.unwrap_or_else(|_| Err("reading it failed".into()));
+            let Some(v) = me.upgrade().filter(|_| wanted.load(Relaxed)) else { return };
             match r {
                 Ok(t) if !t.is_empty() => {
                     v.canvas.show_text(Some(t));
                     v.show_bar();
+                    let (x, y) = v.pointer.get();
+                    if v.canvas.over_text(x, y) {
+                        v.canvas.set_cursor_from_name(Some("text"));
+                    }
                 }
-                r => {
-                    v.text.set_active(false);
-                    v.say(&r.err().unwrap_or_else(|| "No Text in This Picture".into()));
-                }
+                Ok(_) => {}
+                Err(e) => eprintln!("text in picture: {e}"),
             }
         });
     }
 
     fn show_bar(&self) {
-        let shown = self.canvas.imp().text.borrow().is_some();
-        self.text_bar.set_visible(shown);
-        self.text_bar.set_reveal_child(shown);
         let some = self.canvas.selected().is_some();
-        self.copy_text.set_label(if some { "Copy" } else { "Copy All" });
-        self.search.set_sensitive(some);
+        self.text_bar.set_visible(some);
+        self.text_bar.set_reveal_child(some);
     }
 
     pub fn select(&self, what: Option<(Spot, Spot)>) {
@@ -617,12 +628,9 @@ impl Viewer {
         self.select(all);
     }
 
-    /// What is selected, or else all of it.
     fn with_words<T>(&self, f: impl Fn(&Text, Spot, Spot) -> T) -> Option<T> {
-        let text = self.canvas.imp().text.borrow();
-        let text = text.as_ref()?;
-        let (a, b) = self.canvas.selected().or_else(|| text.all())?;
-        Some(f(text, a, b))
+        let (a, b) = self.canvas.selected()?;
+        self.canvas.imp().text.borrow().as_ref().map(|t| f(t, a, b))
     }
 
     fn copy_words(&self) {
@@ -638,13 +646,7 @@ impl Viewer {
         }
     }
 
-    fn wire_text(self: &Rc<Self>, all: &gtk::Button, translate: &gtk::Button) {
-        let me = Rc::downgrade(self);
-        self.text.connect_toggled(move |_| {
-            if let Some(v) = me.upgrade() {
-                v.text_toggled();
-            }
-        });
+    fn wire_text(self: &Rc<Self>, copy: &gtk::Button, search: &gtk::Button, translate: &gtk::Button) {
         let on = |b: &gtk::Button, f: fn(&Rc<Viewer>)| {
             let me = Rc::downgrade(self);
             b.connect_clicked(move |_| {
@@ -653,21 +655,16 @@ impl Viewer {
                 }
             });
         };
-        on(all, |v| v.select_all());
-        on(&self.copy_text, |v| v.copy_words());
-        on(&self.search, |v| v.done_with(v.with_words(Text::text).map(|t| text::search(&t))));
+        on(copy, |v| v.copy_words());
+        on(search, |v| v.done_with(v.with_words(Text::text).map(|t| text::search(&t))));
         on(translate, |v| v.done_with(v.with_words(Text::paragraphs).map(|p| text::translate(&p))));
     }
 
-    /// Escape: first what is selected goes, then the text.
+    /// Escape: first what is selected goes.
     pub fn leave_text(&self) -> bool {
-        let on = self.text.is_active();
-        if self.canvas.selected().is_some() {
-            self.select(None);
-        } else {
-            self.text.set_active(false);
-        }
-        on
+        let some = self.canvas.selected().is_some();
+        self.select(None);
+        some
     }
 
     fn middle(&self, x: f64, y: f64) -> (f64, f64) {
@@ -762,7 +759,6 @@ impl Viewer {
                 self.canvas.turn(1);
                 self.show_percent();
             }
-            gdk::Key::t if self.text.is_visible() => self.text.set_active(!self.text.is_active()),
             gdk::Key::F5 => self.slides.set_active(!self.slides.is_active()),
             gdk::Key::Delete => self.trash(),
             _ => return false,
@@ -794,10 +790,10 @@ impl Viewer {
             let playing = b.is_active();
             b.set_icon_name(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" });
             if let Some(v) = me.upgrade() {
-                if playing {
-                    v.text.set_active(false);
-                }
                 v.next_slide();
+                if !playing {
+                    v.look_for_text();
+                }
             }
         });
 
@@ -920,7 +916,7 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        for t in [&self.timer, &self.hide] {
+        for t in [&self.timer, &self.hide, &self.look] {
             if let Some(t) = t.take() {
                 t.remove();
             }
