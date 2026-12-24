@@ -52,7 +52,7 @@ thread_local! {
 
 pub fn startup(app: &adw::Application) {
     ui::style(include_str!("style.css"));
-    ui::about(app, APP_ID, "Media");
+    ui::about!(app, APP_ID, "Media");
 }
 
 /// The one window; made when there is none.

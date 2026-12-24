@@ -10,11 +10,12 @@ pub mod mpv;
 pub mod player;
 pub mod playlists;
 pub mod prefs;
-pub mod ui;
 pub mod video;
 pub mod viewer;
 pub mod web;
 pub mod youtube;
 pub mod channel;
+
+pub use splash_ui as ui;
 
 pub const APP_ID: &str = "com.splashos.Media";
