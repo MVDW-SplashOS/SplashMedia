@@ -36,6 +36,7 @@ struct Paper {
 struct Row {
     quad: Quad,
     at: (f32, f32),
+    narrow: f32,
     ink: Colour,
     layout: pango::Layout,
 }
@@ -69,10 +70,18 @@ fn lay(c: &Canvas, text: &Text, block: Block, colours: &[Colours], new: String, 
         f.set_absolute_size(size * pango::SCALE as f64);
         f
     };
+    // (letters on whole pixels would be wider when they are small)
+    let context = c.create_pango_context();
+    context.set_round_glyph_positions(false);
+    let layout = |t: &str, size: f64| {
+        let l = pango::Layout::new(&context);
+        l.set_text(t);
+        l.set_font_description(Some(&font(size)));
+        l
+    };
     let words = pieces(&new);
     let wide = |t: &str| {
-        let l = c.create_pango_layout(Some(t));
-        l.set_font_description(Some(&font(100.0)));
+        let l = layout(t, 100.0);
         l.size().0 as f64 / pango::SCALE as f64 / 100.0
     };
     let widths: Vec<f64> = words.iter().map(|w| wide(&w.0)).collect();
@@ -82,13 +91,15 @@ fn lay(c: &Canvas, text: &Text, block: Block, colours: &[Colours], new: String, 
     let rows = rows.into_iter().map(|r| {
         let last = r.pieces.end - 1;
         let said: String = r.pieces.map(|i| words[i].0.clone() + if words[i].1 && i < last { " " } else { "" }).collect();
-        let layout = c.create_pango_layout(Some(&said));
-        layout.set_font_description(Some(&font(size)));
+        let layout = layout(&said, size);
         let ((w, h), (tw, th)) = (slots[r.slot], layout.size());
         let (tw, th) = (tw as f64 / pango::SCALE as f64, th as f64 / pango::SCALE as f64);
+        // never out of its place
+        let narrow = (w / tw.max(0.01)).min(1.0);
+        let tw = tw * narrow;
         let x = if slots.len() == 1 { (w - tw) / 2.0 } else if back { w - tw } else { 0.0 };
         let high = h / r.at.1 as f64;
-        Row { quad: block.rows[r.slot], at: (x as f32, (high * r.at.0 as f64 + (high - th) / 2.0) as f32), ink, layout }
+        Row { quad: block.rows[r.slot], at: (x as f32, (high * r.at.0 as f64 + (high - th) / 2.0) as f32), narrow: narrow as f32, ink, layout }
     });
     Laid { rows: rows.collect(), papers: papers.collect(), lines: block.slots.iter().map(|s| s.line).collect(), text: new }
 }
@@ -130,6 +141,7 @@ impl Laid {
             s.save();
             s.transform(Some(&along(&r.quad)));
             s.translate(&graphene::Point::new(r.at.0, r.at.1));
+            s.scale(r.narrow, 1.0);
             s.append_layout(&r.layout, &rgba(r.ink));
             s.restore();
         }
