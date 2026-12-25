@@ -115,6 +115,18 @@ fn main() {
     assert_eq!(c.pointed().as_deref(), Some(long));
     settle(200);
     shot(&w.window, "video-translated");
+    // the right button opens it, and nothing of it stays
+    let press = c.observe_controllers().iter::<glib::Object>().flatten().filter_map(|g| g.downcast::<gtk::GestureClick>().ok()).find(|g| g.button() == 3).unwrap();
+    p.still.select_all();
+    press.emit_by_name::<()>("pressed", &[&1, &on.0, &on.1]);
+    until("the menu", || c.first_child().is_some_and(|m| m.is::<gtk::PopoverMenu>() && m.is_mapped()));
+    settle(400);
+    let menu = c.first_child().and_downcast::<gtk::PopoverMenu>().unwrap();
+    assert!(menu.width() > 100 && menu.height() > 100, "{} {}", menu.width(), menu.height());
+    shot(&w.window, "video-text-menu");
+    menu.popdown();
+    until("it is gone", || c.first_child().is_none());
+    p.still.select(None);
     c.activate_action("text.copy-translation", None).unwrap();
     assert_eq!(clip(), long);
     c.activate_action("text.original", None).unwrap();
