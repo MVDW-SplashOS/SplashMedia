@@ -2,6 +2,7 @@
 
 use crate::image::{self, Picture, Turn};
 use crate::access::Access;
+use crate::lens::{self, Laid};
 use crate::text::{self, Spot, Text};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -43,6 +44,13 @@ mod imp {
         pub went: Cell<Option<((f64, f64), (f64, f64))>>,
         /// told when something else is selected
         pub access: RefCell<Option<Rc<Access>>>,
+        /// translations over the text (lens.rs), and the one of the menu
+        pub laid: RefCell<Vec<Laid>>,
+        pub pointed: Cell<Option<usize>>,
+        /// one is being made
+        pub busy: Cell<bool>,
+        /// counts what `text` was
+        pub shown_text: Cell<u32>,
     }
 
     #[glib::object_subclass]
@@ -56,6 +64,9 @@ mod imp {
         fn dispose(&self) {
             if let Some(t) = self.timer.take() {
                 t.remove();
+            }
+            while let Some(menu) = self.obj().first_child() {
+                menu.unparent();
             }
         }
     }
@@ -85,6 +96,10 @@ mod imp {
             }
             if let Some(text) = &*self.text.borrow() {
                 s.translate(&graphene::Point::new(-w / 2.0, -h / 2.0));
+                s.save();
+                s.scale(scale as f32, scale as f32);
+                self.laid.borrow().iter().for_each(|l| l.paint(s));
+                s.restore();
                 me.draw_text(s, text, scale);
             }
         }
@@ -155,7 +170,7 @@ impl Canvas {
     }
 
     /// The picture that is shown now, and how it is held.
-    fn shown(&self) -> Option<(gdk::Texture, Turn)> {
+    pub fn shown(&self) -> Option<(gdk::Texture, Turn)> {
         let i = self.imp();
         let p = i.picture.borrow();
         Some((p.as_ref()?.frames.get(i.frame.get())?.0.clone(), i.turn.get()))
@@ -166,6 +181,9 @@ impl Canvas {
         let i = self.imp();
         let known = text.is_some();
         i.text.replace(text);
+        i.laid.take();
+        i.busy.set(false);
+        i.shown_text.set(i.shown_text.get().wrapping_add(1));
         self.select(None);
         let went = i.went.take().filter(|(a, b)| known && self.fits() && (a.0 - b.0).hypot(a.1 - b.1) > 3.0);
         if let Some((a, b)) = went {
@@ -254,7 +272,7 @@ impl Canvas {
             b.to_path()
         };
         if let Some((a, b)) = self.selected() {
-            s.append_fill(&path(&text.marks(a, b)), gsk::FillRule::Winding, &self.color().with_alpha(0.45));
+            s.append_fill(&path(&text.marks(a, b)), gsk::FillRule::Winding, &self.color().with_alpha(if self.imp().busy.get() { 0.2 } else { 0.45 }));
         }
     }
 
@@ -343,7 +361,7 @@ impl Canvas {
 /// Above the controls, while text is selected: copy, search, translate.
 pub fn text_bar() -> (gtk::Revealer, [gtk::Button; 3]) {
     let words = |label: &str, tip: &str| gtk::Button::builder().label(label).tooltip_text(tip).css_classes(["flat"]).valign(gtk::Align::Center).build();
-    let all = [words("Copy", "Ctrl+C"), words("Search", "Search the Web"), words("Translate", "In the Browser")];
+    let all = [words("Copy", "Ctrl+C"), words("Search", "Search the Web"), words("Translate", "In the Picture")];
     let with_text = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass", "with-text"]).halign(gtk::Align::Center).margin_bottom(8).build();
     all.iter().for_each(|b| with_text.append(b));
     (gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).child(&with_text).visible(false).halign(gtk::Align::Center).build(), all)
@@ -705,9 +723,38 @@ impl Viewer {
                 v.select(what);
             }
         })));
-        on(copy, |v| v.copy_words());
-        on(search, |v| v.done_with(v.with_words(Text::text).map(|t| text::search(&t))));
-        on(translate, |v| v.done_with(v.with_words(Text::paragraphs).map(|p| text::translate(&p))));
+        let all: [fn(&Rc<Viewer>); 3] = [|v| v.copy_words(), |v| v.done_with(v.with_words(Text::text).map(|t| text::search(&t))), Viewer::translate];
+        [copy, search, translate].into_iter().zip(all).for_each(|(b, f)| on(b, f));
+        let menu = all.map(|f| {
+            let me = Rc::downgrade(self);
+            Rc::new(move || {
+                if let Some(v) = me.upgrade() {
+                    f(&v);
+                }
+            }) as Rc<dyn Fn()>
+        });
+        lens::menu(&self.canvas, menu, self.sayer());
+    }
+
+    fn sayer(self: &Rc<Self>) -> Rc<dyn Fn(&str)> {
+        let me = Rc::downgrade(self);
+        Rc::new(move |t| {
+            if let Some(v) = me.upgrade() {
+                v.say(t);
+            }
+        })
+    }
+
+    /// What is selected, in its place in the picture.
+    pub fn translate(self: &Rc<Self>) {
+        let Some((texture, _)) = self.canvas.shown() else { return };
+        let pixels = async move { gio::spawn_blocking(move || text::pixels(&texture)).await.ok() };
+        let me = Rc::downgrade(self);
+        lens::translate(&self.canvas, pixels, self.sayer(), Rc::new(move || {
+            if let Some(v) = me.upgrade() {
+                v.show_bar();
+            }
+        }));
     }
 
     /// Escape: first what is selected goes.

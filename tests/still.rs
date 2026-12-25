@@ -96,6 +96,29 @@ fn main() {
     if let Some(words) = splash_ocr_client::words(&s.film) {
         assert_eq!(words, [(Some((at * 1000.0).round() / 1000.0), "two words\nand more".to_string())], "{other}");
     }
+    // a translation, and the menus: of what is selected, and of that
+    let labels = |at: (f64, f64)| {
+        let m = c.menu_at(at.0, at.1);
+        let sections = (0..m.n_items()).filter_map(|i| m.item_link(i, gio::MENU_LINK_SECTION));
+        sections.flat_map(|s| (0..s.n_items()).map(move |i| s.item_attribute_value(i, "action", None).unwrap().get::<String>().unwrap())).collect::<Vec<_>>()
+    };
+    assert!(labels(on).is_empty());
+    p.still.select_all();
+    assert_eq!(labels(on), ["text.copy", "text.search", "text.translate"]);
+    let t = c.said().unwrap();
+    let blocks = t.blocks((0, 0), (1, 8));
+    let colours = t.colours(640, 360, &[40, 90, 40, 255].repeat(640 * 360));
+    let long = "a translation that is much longer than what was there before it";
+    c.put(blocks.into_iter().map(|b| (b, long.to_string())).collect(), &colours, false);
+    assert!(c.selected().is_none());
+    assert_eq!(labels(on), ["text.copy-translation", "text.original"]);
+    assert_eq!(c.pointed().as_deref(), Some(long));
+    settle(200);
+    shot(&w.window, "video-translated");
+    c.activate_action("text.copy-translation", None).unwrap();
+    assert_eq!(clip(), long);
+    c.activate_action("text.original", None).unwrap();
+    assert!(labels(on).is_empty() && c.imp().laid.borrow().is_empty());
     // one click on text plays on, and the text is gone
     click(1, there(120.0, 120.0));
     until("it plays on", || p.now.borrow().playing);

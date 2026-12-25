@@ -21,8 +21,9 @@ so it plays what mpv plays; the window follows GNOME's design.
   `Music/Playlists`, which other players read too. New ones on YouTube are
   private.
 - **Pictures**: zoom, turn, slideshow, and the other pictures of the folder.
-  Text in a picture is selected as any other, by dragging over it: copy it,
-  search for it, or translate it in the browser. [SplashOCR](https://github.com/MVDW-SplashOS/SplashOCR)
+  Text in a picture is selected as any other, by dragging over it. With the
+  right button: copy it, search for it, or translate it, which puts the
+  translation in its place in the picture. [SplashOCR](https://github.com/MVDW-SplashOS/SplashOCR)
   reads the picture that is shown, on this computer. What it read is kept with
   the file, for the next time and for a search. A paused video works the same.
   PNG, JPEG, TIFF, SVG and moving GIFs by itself, and what ffmpeg knows:
@@ -103,6 +104,7 @@ as it is.
 | `src/viewer.rs`, `src/image.rs` | looking at pictures, reading them |
 | `src/text.rs` | the text in a picture: reading, searching, translating |
 | `src/still.rs` | the text in a paused video |
+| `src/lens.rs` | translations over that text, and its menu |
 | `src/library.rs` | the files in your folders, and their thumbnails |
 | `src/account.rs` | the YouTube account: recommendations, subscriptions, playlists |
 | `src/youtube.rs` | what YouTube answers: searching, channels, playlists |

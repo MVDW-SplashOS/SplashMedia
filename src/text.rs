@@ -57,13 +57,18 @@ pub fn read(t: &gdk::Texture, turn: Turn, from: Source, wanted: impl Fn() -> boo
     if let Some(t) = kept(from) {
         return Ok(t);
     }
+    let (w, h, pixels) = pixels(t);
+    read_pixels(&pixels, (w, h), turn, from, wanted)
+}
+
+/// 4 bytes for each, red first. For a thread.
+pub fn pixels(t: &gdk::Texture) -> (usize, usize, Vec<u8>) {
     let (w, h) = (t.width() as usize, t.height() as usize);
     let mut d = gdk::TextureDownloader::new(t);
     d.set_format(gdk::MemoryFormat::R8g8b8a8);
     let (bytes, stride) = d.download_bytes();
-    let pixels: Vec<u8> = if stride == w * 4 { bytes.to_vec() } else { bytes.chunks(stride).take(h).flat_map(|r| &r[..w * 4]).copied().collect() };
-    drop(bytes);
-    read_pixels(&pixels, (w, h), turn, from, wanted)
+    let pixels = if stride == w * 4 { bytes.to_vec() } else { bytes.chunks(stride).take(h).flat_map(|r| &r[..w * 4]).copied().collect() };
+    (w, h, pixels)
 }
 
 /// The same for 4 bytes a pixel, red first. It does not look what was kept.

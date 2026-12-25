@@ -3,6 +3,7 @@ pub mod gui;
 pub mod history;
 pub mod home;
 pub mod image;
+pub mod lens;
 pub mod library;
 pub mod lists;
 pub mod mpris;

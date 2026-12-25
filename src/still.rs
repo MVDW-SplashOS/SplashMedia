@@ -4,6 +4,7 @@
 
 use crate::access::Access;
 use crate::image::Turn;
+use crate::lens;
 use crate::mpv::Frame;
 use crate::player::Player;
 use crate::text::{self, Spot, Text};
@@ -176,6 +177,30 @@ impl Still {
         words.is_some()
     }
 
+    fn sayer(&self) -> Rc<dyn Fn(&str)> {
+        let p = self.player.borrow().clone();
+        Rc::new(move |t| {
+            if let Some(p) = p.upgrade() {
+                p.say(t);
+            }
+        })
+    }
+
+    /// What is selected, in its place in the video, until that plays on.
+    pub fn translate(self: &Rc<Self>) {
+        let Some(p) = self.player.borrow().upgrade() else { return };
+        let pixels = async move {
+            let f = p.mpv.frame().await?;
+            Some((f.width, f.height, rows(&f)))
+        };
+        let me = Rc::downgrade(self);
+        lens::translate(&self.canvas, pixels, self.sayer(), Rc::new(move || {
+            if let Some(s) = me.upgrade() {
+                s.show_bar();
+            }
+        }));
+    }
+
     /// A press on the text or, while some is selected, beside it.
     pub fn pressed(&self, x: f64, y: f64) {
         self.had.set(self.canvas.selected().is_some());
@@ -219,20 +244,23 @@ impl Still {
                 p.say(&e);
             }
         };
-        let on = |b: &gtk::Button, f: Box<dyn Fn(&Still)>| {
+        let on = |f: Box<dyn Fn(&Rc<Still>)>| {
             let me = Rc::downgrade(self);
-            b.connect_clicked(move |_| {
+            Rc::new(move || {
                 if let Some(s) = me.upgrade() {
                     f(&s);
                 }
-            });
+            }) as Rc<dyn Fn()>
         };
-        let [copy, search, translate] = &self.buttons;
-        on(copy, Box::new(|s| {
+        let copy = on(Box::new(|s| {
             s.copy();
         }));
-        on(search, Box::new(move |s| done(s, s.with_words(Text::text).map(|t| text::search(&t)))));
-        on(translate, Box::new(move |s| done(s, s.with_words(Text::paragraphs).map(|t| text::translate(&t)))));
+        let search = on(Box::new(move |s| done(s, s.with_words(Text::text).map(|t| text::search(&t)))));
+        let all = [copy, search, on(Box::new(Still::translate))];
+        for (b, f) in self.buttons.iter().zip(all.clone()) {
+            b.connect_clicked(move |_| f());
+        }
+        lens::menu(&self.canvas, all, self.sayer());
         let me = Rc::downgrade(self);
         self.canvas.imp().access.replace(Some(Access::new(&self.canvas, move |what| {
             if let Some(s) = me.upgrade() {
