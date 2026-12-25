@@ -1,6 +1,7 @@
 //! The page with the picture: mpv, the controls over it that go away while
 //! a video plays, and the playlist at the side.
 
+use crate::still::Still;
 use crate::history::{Entry, History};
 use crate::library;
 use crate::mpv::{Event, Mpv};
@@ -46,6 +47,8 @@ pub struct Player {
     pub history: Rc<History>,
     pub now: RefCell<Now>,
     pub position: Cell<f64>,
+    /// the text of a paused video
+    pub still: Rc<Still>,
     pub controls: gtk::Revealer,
     pub header: gtk::Revealer,
     pub play: gtk::Button,
@@ -241,9 +244,12 @@ impl Player {
         let over = gtk::Overlay::builder().child(&area).css_classes(["picture"]).build();
         let curtain = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).can_target(false).css_classes(["curtain"]).build();
         over.add_overlay(&curtain);
+        let still = Still::new();
+        over.add_overlay(&still.canvas);
         over.add_overlay(&music);
         over.add_overlay(&busy);
         over.add_overlay(&controls);
+        over.add_overlay(&still.bar);
         over.add_overlay(&header);
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&over));
@@ -263,12 +269,13 @@ impl Player {
         let actions = gio::SimpleActionGroup::new();
         page.insert_action_group("player", Some(&actions));
         let p = Rc::new(Player {
-            mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, curtain, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
+            mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), still, controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, curtain, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
             chapters, chapters_button, names: RefCell::default(), marks, extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), loading: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
         });
         p.history.enabled.set(p.prefs.borrow().resume);
         p.make_actions();
         p.wire(&over, &rewind, &forward);
+        p.still.wire(&p);
         let me = Rc::downgrade(&p);
         p.mpv.listen(move |e| {
             if let Some(p) = me.upgrade() {
@@ -443,6 +450,7 @@ impl Player {
                 if let Some(f) = &*self.seeked.borrow() {
                     f(self.position.get());
                 }
+                self.still.changed();
             }
             Event::End(error) => {
                 self.busy.set_visible(false);
@@ -477,6 +485,7 @@ impl Player {
             let playing = self.mpv.get("pause") == Value::Bool(false);
             *n = Now { uri: address.clone(), title: title.clone(), picture, playing, first: n.first, last: n.last, ..Default::default() };
         }
+        self.still.changed();
         self.tell();
         // nothing of the one before in the seek bar
         self.property("chapter-list", Value::Null);
@@ -590,6 +599,9 @@ impl Player {
                     if (before * 4.0).floor() != (at * 4.0).floor() {
                         self.show_time();
                     }
+                    if !self.now.borrow().playing {
+                        self.still.changed();
+                    }
                 }
             }
             "duration" => {
@@ -605,6 +617,7 @@ impl Player {
                 self.now.borrow_mut().playing = v == Value::Bool(false);
                 self.tell();
                 self.poke();
+                self.still.changed();
             }
             "idle-active" if v == Value::Bool(true) => {
                 self.now.replace(Now::default());
@@ -614,6 +627,7 @@ impl Player {
                 self.position.set(0.0);
                 self.busy.set_visible(false);
                 self.tell();
+                self.still.changed();
             }
             "media-title" => {
                 let mut n = self.now.borrow_mut();
@@ -948,15 +962,17 @@ impl Player {
             }
         });
         self.area.add_controller(click);
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        let me = Rc::downgrade(self);
-        scroll.connect_scroll(move |_, _, dy| {
-            if let Some(p) = me.upgrade() {
-                p.louder(if dy < 0.0 { 5 } else { -5 });
-            }
-            glib::Propagation::Stop
-        });
-        self.area.add_controller(scroll);
+        for w in [self.area.upcast_ref::<gtk::Widget>(), self.still.canvas.upcast_ref()] {
+            let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+            let me = Rc::downgrade(self);
+            scroll.connect_scroll(move |_, _, dy| {
+                if let Some(p) = me.upgrade() {
+                    p.louder(if dy < 0.0 { 5 } else { -5 });
+                }
+                glib::Propagation::Stop
+            });
+            w.add_controller(scroll);
+        }
     }
 
     /// Where the middle of the knob is at the start of the seek bar, and how

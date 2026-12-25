@@ -31,6 +31,11 @@ path = "tests/hands.rs"
 harness = false
 
 [[test]]
+name = "still"
+path = "tests/still.rs"
+harness = false
+
+[[test]]
 name = "eyes"
 path = "tests/eyes.rs"
 harness = false

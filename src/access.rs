@@ -5,11 +5,11 @@
 //! Not GtkAccessibleText: only GTK 4.22 lets a selection be changed by that.
 
 use crate::text::{Spot, Text};
-use crate::viewer::Viewer;
+use crate::viewer::Canvas;
 use gtk::prelude::*;
 use gtk::{gio, glib, graphene};
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 const PATH: &str = "/com/splashos/media/picture_text";
 const EVENTS: &str = "org.a11y.atspi.Event.Object";
@@ -60,21 +60,23 @@ fn all(text: &Text) -> Vec<char> {
 }
 
 pub struct Access {
-    viewer: Weak<Viewer>,
+    canvas: glib::WeakRef<Canvas>,
+    select: Box<dyn Fn(Option<(Spot, Spot)>)>,
     bus: RefCell<Option<gio::DBusConnection>>,
     connecting: Cell<bool>,
     said: Cell<Option<(Spot, Spot)>>,
 }
 
 impl Access {
-    pub fn new(viewer: &Rc<Viewer>) -> Rc<Access> {
-        Rc::new(Access { viewer: Rc::downgrade(viewer), bus: RefCell::default(), connecting: Cell::new(false), said: Cell::new(None) })
+    /// `select`: something else is to be selected.
+    pub fn new(canvas: &Canvas, select: impl Fn(Option<(Spot, Spot)>) + 'static) -> Rc<Access> {
+        Rc::new(Access { canvas: canvas.downgrade(), select: Box::new(select), bus: RefCell::default(), connecting: Cell::new(false), said: Cell::new(None) })
     }
 
     /// Something else is selected. There is nothing on the bus before the
     /// first time, nor when nobody listens there.
     pub fn changed(self: &Rc<Self>) {
-        let now = self.viewer.upgrade().and_then(|v| v.canvas.selected());
+        let now = self.canvas.upgrade().and_then(|c| c.selected());
         if self.said.replace(now) == now {
             return;
         }
@@ -131,36 +133,36 @@ impl Access {
     }
 
     fn property(&self, name: &str) -> Option<glib::Variant> {
-        let v = self.viewer.upgrade()?;
-        let text = v.canvas.said();
+        let canvas = self.canvas.upgrade()?;
+        let text = canvas.said();
         Some(match name {
             "Name" | "Description" => "".to_variant(),
             // (without one the places count from the window, as they do)
             "Parent" => ("", glib::variant::ObjectPath::try_from("/org/a11y/atspi/null").ok()?).to_variant(),
             "CharacterCount" => text.as_ref().map_or(0, |t| all(t).len() as i32).to_variant(),
-            "CaretOffset" => text.as_ref().zip(v.canvas.selected()).map_or(0, |(t, (_, b))| offset(t, b)).to_variant(),
+            "CaretOffset" => text.as_ref().zip(canvas.selected()).map_or(0, |(t, (_, b))| offset(t, b)).to_variant(),
             _ => 0i32.to_variant(),
         })
     }
 
     fn answer(&self, method: &str, args: &glib::Variant) -> Option<glib::Variant> {
-        let v = self.viewer.upgrade()?;
+        let canvas = self.canvas.upgrade()?;
         let number = |i: usize| args.child_value(i).get::<i32>();
         // from the window
         let place = |r: graphene::Rect| (r.x().round() as i32, r.y().round() as i32, r.width().round() as i32, r.height().round() as i32);
-        let root = v.canvas.root()?;
+        let root = canvas.root()?;
         match method {
             "GetRole" => return Some((ROLE,).to_variant()),
             "GetIndexInParent" => return Some((-1i32,).to_variant()),
             "GetInterfaces" => return Some((vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Component", "org.a11y.atspi.Text"],).to_variant()),
             "GetExtents" => {
-                let seen = v.canvas.is_mapped() && args.child_value(0).get::<u32>() != Some(SCREEN);
-                return seen.then(|| v.canvas.compute_bounds(&root)).flatten().map(|b| (place(b),).to_variant());
+                let seen = canvas.is_mapped() && args.child_value(0).get::<u32>() != Some(SCREEN);
+                return seen.then(|| canvas.compute_bounds(&root)).flatten().map(|b| (place(b),).to_variant());
             }
             _ => {}
         }
-        let text = v.canvas.said()?;
-        let selected = v.canvas.selected().map(|(a, b)| (offset(&text, a.min(b)), offset(&text, a.max(b))));
+        let text = canvas.said()?;
+        let selected = canvas.selected().map(|(a, b)| (offset(&text, a.min(b)), offset(&text, a.max(b))));
         match method {
             "GetText" => {
                 let all = all(&text);
@@ -175,26 +177,26 @@ impl Access {
                 let new = a.zip(b).filter(|(a, b)| a < b && number(0) == Some(0));
                 // (what is selected already stays the way it was dragged)
                 if new.is_some() && selected != Some((number(1)?, number(2)?)) {
-                    v.select(new);
+                    (self.select)(new);
                 }
                 Some((new.is_some(),).to_variant())
             }
-            "GetCharacterExtents" if v.canvas.is_mapped() && args.child_value(1).get::<u32>() != Some(SCREEN) => {
+            "GetCharacterExtents" if canvas.is_mapped() && args.child_value(1).get::<u32>() != Some(SCREEN) => {
                 let (line, at) = spot(&text, number(0)?)?;
                 let n = text.lines[line].text.len();
                 // the break is a line's end, without a width
                 let (one, thin) = if at < n { (at, false) } else { (n.checked_sub(1)?, true) };
                 let quad = *text.marks((line, one), (line, one + 1)).first()?;
-                let at: Vec<_> = (if thin { [quad[1], quad[1], quad[2], quad[2]] } else { quad }).into_iter().map(|p| v.canvas.on_screen(p)).collect();
+                let at: Vec<_> = (if thin { [quad[1], quad[1], quad[2], quad[2]] } else { quad }).into_iter().map(|p| canvas.on_screen(p)).collect();
                 let least = |f: fn(&(f64, f64)) -> f64| at.iter().map(f).fold(f64::INFINITY, f64::min);
                 let most = |f: fn(&(f64, f64)) -> f64| at.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
                 let (x, y, right, bottom) = (least(|p| p.0), least(|p| p.1), most(|p| p.0), most(|p| p.1));
-                let from = v.canvas.compute_point(&root, &graphene::Point::new(x as f32, y as f32))?;
+                let from = canvas.compute_point(&root, &graphene::Point::new(x as f32, y as f32))?;
                 Some(place(graphene::Rect::new(from.x(), from.y(), (right - x) as f32, (bottom - y).max(1.0) as f32)).to_variant())
             }
             "GetOffsetAtPoint" if args.child_value(2).get::<u32>() != Some(SCREEN) => {
-                let at = root.compute_point(&v.canvas, &graphene::Point::new(number(0)? as f32, number(1)? as f32))?;
-                let near = text.near(v.canvas.in_picture(at.x().into(), at.y().into()))?;
+                let at = root.compute_point(&canvas, &graphene::Point::new(number(0)? as f32, number(1)? as f32))?;
+                let near = text.near(canvas.in_picture(at.x().into(), at.y().into()))?;
                 Some((offset(&text, near),).to_variant())
             }
             _ => None,

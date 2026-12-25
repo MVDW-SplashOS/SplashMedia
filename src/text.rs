@@ -4,10 +4,11 @@
 use crate::image::Turn;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-pub use splash_ocr_client::{Spot, Text};
+pub use splash_ocr_client::{Moment, Spot, Text};
 use splash_ocr_client as ocr;
+use std::path::Path;
 
-/// Without splash-ocr there is no button.
+/// Without splash-ocr a picture is only a picture.
 pub fn available() -> bool {
     ocr::available()
 }
@@ -42,19 +43,38 @@ fn held(pixels: &[u8], (w, h): (usize, usize), turn: Turn) -> (usize, usize, Vec
     (tw, th, out)
 }
 
+/// Where a picture comes from: its file, and for a video the moment. What it
+/// says is kept there, so it is read only once.
+pub type Source<'a> = Option<(&'a Path, Moment)>;
+
+pub fn kept(from: Source) -> Option<Text> {
+    from.and_then(|(file, at)| ocr::kept(file, at))
+}
+
 /// What the picture says, held like this; the places are the picture's own.
 /// For a thread; it stops when the picture is not `wanted` any longer.
-pub fn read(t: &gdk::Texture, turn: Turn, wanted: impl Fn() -> bool + Sync) -> Result<Text, String> {
+pub fn read(t: &gdk::Texture, turn: Turn, from: Source, wanted: impl Fn() -> bool + Sync) -> Result<Text, String> {
+    if let Some(t) = kept(from) {
+        return Ok(t);
+    }
     let (w, h) = (t.width() as usize, t.height() as usize);
     let mut d = gdk::TextureDownloader::new(t);
     d.set_format(gdk::MemoryFormat::R8g8b8a8);
     let (bytes, stride) = d.download_bytes();
     let pixels: Vec<u8> = if stride == w * 4 { bytes.to_vec() } else { bytes.chunks(stride).take(h).flat_map(|r| &r[..w * 4]).copied().collect() };
     drop(bytes);
-    let (tw, th, pixels) = held(&pixels, (w, h), turn);
+    read_pixels(&pixels, (w, h), turn, from, wanted)
+}
+
+/// The same for 4 bytes a pixel, red first. It does not look what was kept.
+pub fn read_pixels(pixels: &[u8], (w, h): (usize, usize), turn: Turn, from: Source, wanted: impl Fn() -> bool + Sync) -> Result<Text, String> {
+    let (tw, th, pixels) = held(pixels, (w, h), turn);
     let mut text = ocr::read_while(&ocr::picture(tw as u32, th as u32, &pixels), wanted)?;
     for p in text.lines.iter_mut().flat_map(|l| &mut l.quad) {
         *p = unturned(*p, (w as f64, h as f64), turn);
+    }
+    if let Some((file, at)) = from {
+        ocr::keep(file, at, &text);
     }
     Ok(text)
 }

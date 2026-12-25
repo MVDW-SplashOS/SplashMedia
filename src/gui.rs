@@ -578,13 +578,21 @@ impl Window {
         keys.connect_key_pressed(move |_, key, _, mods| {
             let Some(w) = me.upgrade() else { return glib::Propagation::Proceed };
             if mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
-                return glib::Propagation::Proceed;
+                // the text of a paused video
+                let still = &w.player.still;
+                let done = mods.contains(gdk::ModifierType::CONTROL_MASK) && match key.to_lower() {
+                    gdk::Key::c => still.copy(),
+                    gdk::Key::a => still.select_all(),
+                    _ => false,
+                };
+                return if done { glib::Propagation::Stop } else { glib::Propagation::Proceed };
             }
             let ours = match key.to_lower() {
                 gdk::Key::f => {
                     w.player.fullscreen.emit_clicked();
                     true
                 }
+                gdk::Key::Escape if w.player.still.leave() => true,
                 gdk::Key::Escape if w.window.is_fullscreen() => {
                     w.window.unfullscreen();
                     true

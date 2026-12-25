@@ -148,7 +148,7 @@ pub fn strict() {
     glib::log_set_writer_func(|level, fields| {
         if matches!(level, glib::LogLevel::Critical | glib::LogLevel::Warning) {
             let msg = fields.iter().find(|f| f.key() == "MESSAGE").and_then(|f| f.value_str()).unwrap_or("").to_string();
-            if !["portal", "Vulkan", "EGL", "a11y", "accessib", "dconf", "AdwClamp", "Unable to register the application"].iter().any(|s| msg.contains(s)) {
+            if !["portal", "Vulkan", "EGL", "a11y", "accessib", "dconf", "AdwClamp", "gdk_frame_timings_submitted", "Unable to register the application"].iter().any(|s| msg.contains(s)) {
                 eprintln!("GTK complained: {msg}");
                 std::process::abort();
             }

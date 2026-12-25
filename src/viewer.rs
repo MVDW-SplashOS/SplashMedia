@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Full screen: the controls go after this.
 /// How long a picture is looked at before its text is read.
 const LOOK: Duration = Duration::from_millis(400);
+/// Full screen: the controls go after this.
 const AWAY: Duration = Duration::from_millis(2500);
 const CLOSEST: f64 = 20.0;
 
@@ -31,6 +31,9 @@ mod imp {
         pub pan: Cell<(f64, f64)>,
         pub turn: Cell<Turn>,
         pub timer: RefCell<Option<glib::SourceId>>,
+        /// over something else that shows the picture (a video), which has this
+        /// size and fills the widget: only its text is here
+        pub glass: Cell<Option<(f64, f64)>>,
         /// what it says, once that is known
         pub text: RefCell<Option<Text>>,
         pub selected: Cell<Option<(Spot, Spot)>>,
@@ -58,12 +61,18 @@ mod imp {
     }
 
     impl WidgetImpl for Canvas {
+        /// (beside the text, what is below gets the pointer)
+        fn contains(&self, x: f64, y: f64) -> bool {
+            self.parent_contains(x, y) && (self.glass.get().is_none() || self.obj().selected().is_some() || self.obj().over_text(x, y))
+        }
+
         fn snapshot(&self, s: &gtk::Snapshot) {
             let p = self.picture.borrow();
-            let Some((t, _)) = p.as_ref().and_then(|p| p.frames.get(self.frame.get())) else { return };
+            let shown = p.as_ref().and_then(|p| p.frames.get(self.frame.get())).map(|f| &f.0);
+            let Some((w, h)) = self.glass.get().or(shown.map(|t| (t.width() as f64, t.height() as f64))) else { return };
             let me = self.obj();
             let (scale, turn, (x, y)) = (me.scale(), self.turn.get(), self.pan.get());
-            let (w, h) = ((t.width() as f64 * scale) as f32, (t.height() as f64 * scale) as f32);
+            let (w, h) = ((w * scale) as f32, (h * scale) as f32);
             s.translate(&graphene::Point::new((me.width() as f64 / 2.0 + x) as f32, (me.height() as f64 / 2.0 + y) as f32));
             s.rotate(90.0 * turn.quarters as f32);
             if turn.mirrored {
@@ -71,7 +80,9 @@ mod imp {
             }
             // from close by, the pixels are what one wants to see
             let filter = if scale * me.scale_factor() as f64 > 4.0 { gsk::ScalingFilter::Nearest } else { gsk::ScalingFilter::Trilinear };
-            s.append_scaled_texture(t, filter, &graphene::Rect::new(-w / 2.0, -h / 2.0, w, h));
+            if let Some(t) = shown {
+                s.append_scaled_texture(t, filter, &graphene::Rect::new(-w / 2.0, -h / 2.0, w, h));
+            }
             if let Some(text) = &*self.text.borrow() {
                 s.translate(&graphene::Point::new(-w / 2.0, -h / 2.0));
                 me.draw_text(s, text, scale);
@@ -90,6 +101,23 @@ glib::wrapper! {
 }
 
 impl Canvas {
+    /// The text of a video that stands still: laid over it.
+    pub fn glass() -> Canvas {
+        let c = Canvas::new();
+        c.set_focusable(false);
+        c.set_visible(false);
+        c
+    }
+
+    /// The size of the picture below, how it is held, and what it says.
+    pub fn lay(&self, over: Option<((f64, f64), Turn, Text)>) {
+        let i = self.imp();
+        i.glass.set(over.as_ref().map(|o| o.0));
+        i.turn.set(over.as_ref().map_or(Turn::default(), |o| o.1));
+        self.set_visible(over.is_some());
+        self.show_text(over.map(|o| o.2));
+    }
+
     fn new() -> Canvas {
         glib::Object::builder().property("css-classes", ["canvas"].to_value()).property("hexpand", true).property("vexpand", true).property("focusable", true).property("overflow", gtk::Overflow::Hidden).property("accessible-role", gtk::AccessibleRole::Img).build()
     }
@@ -190,7 +218,7 @@ impl Canvas {
     }
 
     /// Over text it selects, elsewhere it moves the picture.
-    fn drag_from(&self, x: f64, y: f64) {
+    pub fn drag_from(&self, x: f64, y: f64) {
         let at = self.in_picture(x, y);
         let spot = self.imp().text.borrow().as_ref().filter(|t| t.over(at).is_some()).and_then(|t| t.near(at));
         self.imp().from.set((self.imp().pan.get(), spot));
@@ -209,7 +237,7 @@ impl Canvas {
         }
     }
 
-    fn over_text(&self, x: f64, y: f64) -> bool {
+    pub fn over_text(&self, x: f64, y: f64) -> bool {
         self.imp().text.borrow().as_ref().is_some_and(|t| t.over(self.in_picture(x, y)).is_some())
     }
 
@@ -233,13 +261,15 @@ impl Canvas {
     /// Of the picture as it is held; zero without one.
     pub fn size(&self) -> (f64, f64) {
         let p = self.imp().picture.borrow();
-        let (w, h) = p.as_ref().map_or((0, 0), |p| (p.frames[0].0.width(), p.frames[0].0.height()));
-        if self.imp().turn.get().quarters % 2 == 1 { (h.into(), w.into()) } else { (w.into(), h.into()) }
+        let (w, h) = self.imp().glass.get().or(p.as_ref().map(|p| (p.frames[0].0.width() as f64, p.frames[0].0.height() as f64))).unwrap_or_default();
+        if self.imp().turn.get().quarters % 2 == 1 { (h, w) } else { (w, h) }
     }
 
     fn whole(&self) -> f64 {
         let (w, h) = self.size();
-        (self.width() as f64 / w.max(1.0)).min(self.height() as f64 / h.max(1.0)).min(self.real())
+        let whole = (self.width() as f64 / w.max(1.0)).min(self.height() as f64 / h.max(1.0));
+        // (a video is as large as fits)
+        if self.imp().glass.get().is_some() { whole } else { whole.min(self.real()) }
     }
 
     /// One pixel of the picture on one of the screen.
@@ -310,6 +340,15 @@ impl Canvas {
     }
 }
 
+/// Above the controls, while text is selected: copy, search, translate.
+pub fn text_bar() -> (gtk::Revealer, [gtk::Button; 3]) {
+    let words = |label: &str, tip: &str| gtk::Button::builder().label(label).tooltip_text(tip).css_classes(["flat"]).valign(gtk::Align::Center).build();
+    let all = [words("Copy", "Ctrl+C"), words("Search", "Search the Web"), words("Translate", "In the Browser")];
+    let with_text = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass", "with-text"]).halign(gtk::Align::Center).margin_bottom(8).build();
+    all.iter().for_each(|b| with_text.append(b));
+    (gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).child(&with_text).visible(false).halign(gtk::Align::Center).build(), all)
+}
+
 type Read = Result<Picture, String>;
 
 pub struct Viewer {
@@ -378,15 +417,7 @@ impl Viewer {
         for w in [previous.upcast_ref::<gtk::Widget>(), out.upcast_ref(), percent.upcast_ref(), closer.upcast_ref(), turn.upcast_ref(), slides.upcast_ref(), fullscreen.upcast_ref(), next.upcast_ref()] {
             panel.append(w);
         }
-        // above the controls, while text is selected
-        let words = |label: &str, tip: &str| gtk::Button::builder().label(label).tooltip_text(tip).css_classes(["flat"]).valign(gtk::Align::Center).build();
-        let copy = words("Copy", "Ctrl+C");
-        let (search, translate) = (words("Search", "Search the Web"), words("Translate", "In the Browser"));
-        let with_text = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass", "with-text"]).halign(gtk::Align::Center).margin_bottom(8).build();
-        for b in [&copy, &search, &translate] {
-            with_text.append(b);
-        }
-        let text_bar = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).child(&with_text).visible(false).halign(gtk::Align::Center).build();
+        let (text_bar, [copy, search, translate]) = text_bar();
         let bars = gtk::Box::new(gtk::Orientation::Vertical, 0);
         bars.append(&text_bar);
         bars.append(&panel);
@@ -579,8 +610,10 @@ impl Viewer {
         if !still || self.slides.is_active() || !text::available() || self.canvas.imp().text.borrow().is_some() {
             return;
         }
+        // (what was read before is there at once)
+        let known = self.current().is_some_and(|p| text::kept(Some((&p, None))).is_some());
         let me = Rc::downgrade(self);
-        self.look.replace(Some(glib::timeout_add_local_once(LOOK, move || {
+        self.look.replace(Some(glib::timeout_add_local_once(if known { Duration::ZERO } else { LOOK }, move || {
             if let Some(v) = me.upgrade() {
                 v.look.replace(None);
                 v.find_text();
@@ -601,12 +634,12 @@ impl Viewer {
     /// Nobody has to know of this: a picture without text, or one that cannot
     /// be read, is a picture as any other.
     fn find_text(self: &Rc<Self>) {
-        let Some((texture, turn)) = self.canvas.shown() else { return };
+        let (Some((texture, turn)), Some(path)) = (self.canvas.shown(), self.current()) else { return };
         let wanted = Arc::new(AtomicBool::new(true));
         self.wanted.replace(wanted.clone());
         let (me, w) = (Rc::downgrade(self), wanted.clone());
         glib::spawn_future_local(async move {
-            let r = gio::spawn_blocking(move || text::read(&texture, turn, || w.load(Relaxed))).await.unwrap_or_else(|_| Err("reading it failed".into()));
+            let r = gio::spawn_blocking(move || text::read(&texture, turn, Some((&path, None)), || w.load(Relaxed))).await.unwrap_or_else(|_| Err("reading it failed".into()));
             let Some(v) = me.upgrade().filter(|_| wanted.load(Relaxed)) else { return };
             match r {
                 Ok(t) if !t.is_empty() => {
@@ -666,7 +699,12 @@ impl Viewer {
                 }
             });
         };
-        self.canvas.imp().access.replace(Some(Access::new(self)));
+        let me = Rc::downgrade(self);
+        self.canvas.imp().access.replace(Some(Access::new(&self.canvas, move |what| {
+            if let Some(v) = me.upgrade() {
+                v.select(what);
+            }
+        })));
         on(copy, |v| v.copy_words());
         on(search, |v| v.done_with(v.with_words(Text::text).map(|t| text::search(&t))));
         on(translate, |v| v.done_with(v.with_words(Text::paragraphs).map(|p| text::translate(&p))));

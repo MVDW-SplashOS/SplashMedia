@@ -194,6 +194,17 @@ fn main() {
     // Escape: the selection, and only then the picture
     key_escape(&v.page);
     assert!(v.canvas.selected().is_none() && !v.text_bar.is_visible() && page() == "viewer");
+    // it is kept with the file: there at once the next time, and for a search
+    let film_words = splash_ocr_client::words(&v.current().unwrap());
+    assert!(film_words.is_none_or(|w| w == [(None, "two words\nand more".to_string())]));
+    std::fs::remove_file(s.home.join("asked")).unwrap();
+    key(gdk::Key::Right);
+    key(gdk::Key::Left);
+    until("it is known", known);
+    settle(500);
+    assert!(!s.home.join("asked").exists());
+    let forget = || std::fs::remove_dir_all(s.home.join(".cache/splash-ocr")).unwrap();
+    forget();
     // gone on before it was read, and a drag that is over before it is
     key(gdk::Key::Right);
     key(gdk::Key::Left);
@@ -208,6 +219,7 @@ fn main() {
     for says in [r#"{"width": 1, "height": 1, "lines": []}"#, "no"] {
         std::fs::write(&says_this, says).unwrap();
         std::fs::remove_file(s.home.join("asked")).unwrap();
+        forget();
         key(gdk::Key::Right);
         key(gdk::Key::Left);
         until("it is asked", || s.home.join("asked").exists());

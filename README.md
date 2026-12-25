@@ -23,7 +23,8 @@ so it plays what mpv plays; the window follows GNOME's design.
 - **Pictures**: zoom, turn, slideshow, and the other pictures of the folder.
   Text in a picture is selected as any other, by dragging over it: copy it,
   search for it, or translate it in the browser. [SplashOCR](https://github.com/MVDW-SplashOS/SplashOCR)
-  reads the picture that is shown, on this computer.
+  reads the picture that is shown, on this computer. What it read is kept with
+  the file, for the next time and for a search. A paused video works the same.
   PNG, JPEG, TIFF, SVG and moving GIFs by itself, and what ffmpeg knows:
   WebP, AVIF, HEIC.
 - **Player**: controls that go away by themselves, what comes next beside the
@@ -77,6 +78,7 @@ as it is.
 | `,`, `.` | one picture back, on |
 | Ctrl+D | add to a playlist |
 | Ctrl+S | save the online video, with Downloads |
+| Ctrl+C, Ctrl+A | paused: copy the selected text, select all of it |
 | Ctrl+F | search |
 
 | Pictures | |
@@ -100,6 +102,7 @@ as it is.
 | `src/playlists.rs` | the playlist files |
 | `src/viewer.rs`, `src/image.rs` | looking at pictures, reading them |
 | `src/text.rs` | the text in a picture: reading, searching, translating |
+| `src/still.rs` | the text in a paused video |
 | `src/library.rs` | the files in your folders, and their thumbnails |
 | `src/account.rs` | the YouTube account: recommendations, subscriptions, playlists |
 | `src/youtube.rs` | what YouTube answers: searching, channels, playlists |

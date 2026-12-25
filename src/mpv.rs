@@ -16,6 +16,7 @@ union NodeValue {
     int: i64,
     double: f64,
     list: *mut NodeList,
+    bytes: *mut ByteArray,
 }
 #[repr(C)]
 struct Node {
@@ -27,6 +28,11 @@ struct NodeList {
     num: c_int,
     values: *mut Node,
     keys: *mut *mut c_char,
+}
+#[repr(C)]
+struct ByteArray {
+    data: *const u8,
+    size: usize,
 }
 #[repr(C)]
 struct RawEvent {
@@ -131,6 +137,25 @@ fn check(e: c_int) -> Result<(), String> {
     if e >= 0 { Ok(()) } else { Err(unsafe { text(mpv_error_string(e)) }) }
 }
 
+/// The picture of a video as it is in the file: not turned, without subtitles.
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    /// blue, green, red and nothing
+    pub pixels: Vec<u8>,
+}
+
+unsafe fn frame(n: &Node) -> Option<Frame> {
+    let list = (n.format == 8).then(|| n.u.list.as_ref()).flatten()?;
+    let get = |name: &CStr| (0..list.num as usize).find(|i| CStr::from_ptr(*list.keys.add(*i)) == name).map(|i| &*list.values.add(i));
+    let number = |name| get(name).filter(|n| n.format == 4).and_then(|n| usize::try_from(n.u.int).ok());
+    let (width, height, stride) = (number(c"w")?, number(c"h")?, number(c"stride")?);
+    let data = get(c"data").filter(|n| n.format == 9)?.u.bytes.as_ref()?;
+    let whole = width > 0 && height > 0 && stride >= width * 4 && data.size >= stride * (height - 1) + width * 4;
+    (whole && value(get(c"format")?) == "bgr0").then(|| Frame { width, height, stride, pixels: std::slice::from_raw_parts(data.data, data.size).to_vec() })
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     /// an observed property has this value now
@@ -170,6 +195,9 @@ pub struct Mpv {
     waker: RefCell<Option<Box<Waker>>>,
     draw_waker: RefCell<Option<Box<Waker>>>,
     listener: RefCell<Option<Rc<Listener>>>,
+    /// who asked for a frame: the number of the request
+    frames: RefCell<Vec<(u64, async_channel::Sender<Option<Frame>>)>>,
+    asked: Cell<u64>,
 }
 
 impl Mpv {
@@ -193,7 +221,7 @@ impl Mpv {
                 return Err(e);
             }
             mpv_hook_add(h, 0, c"on_load".as_ptr(), 50);
-            let m = Rc::new(Mpv { h, render: Rc::new(Cell::new(std::ptr::null_mut())), waker: RefCell::default(), draw_waker: RefCell::default(), listener: RefCell::default() });
+            let m = Rc::new(Mpv { h, render: Rc::new(Cell::new(std::ptr::null_mut())), waker: RefCell::default(), draw_waker: RefCell::default(), listener: RefCell::default(), frames: RefCell::default(), asked: Cell::new(0) });
             let weak = Rc::downgrade(&m);
             let waker = on_wake(move || {
                 if let Some(m) = weak.upgrade() {
@@ -222,6 +250,15 @@ impl Mpv {
                 let e = &*mpv_wait_event(self.h, 0.0);
                 match e.id {
                     0 => return,
+                    5 => {
+                        // (0: a command nobody waits for)
+                        let at = self.frames.borrow().iter().position(|f| f.0 == e.userdata);
+                        if let Some(i) = at {
+                            let one = if e.error >= 0 && !e.data.is_null() { frame(&*(e.data as *const Node)) } else { None };
+                            let _ = self.frames.borrow_mut().remove(i).1.try_send(one);
+                        }
+                        continue;
+                    }
                     7 => {
                         let end = &*(e.data as *const EventEndFile);
                         // 4: an error
@@ -250,12 +287,27 @@ impl Mpv {
         unsafe { mpv_hook_continue(self.h, id) };
     }
 
+    /// The picture that is shown now.
+    pub async fn frame(&self) -> Option<Frame> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.asked.set(self.asked.get() + 1);
+        self.frames.borrow_mut().push((self.asked.get(), tx));
+        // (without waiting: mpv may need this thread to draw it)
+        self.run(self.asked.get(), &["screenshot-raw", "video"]);
+        rx.recv().await.ok()?
+    }
+
     pub fn command(&self, args: &[&str]) {
+        self.run(0, args);
+    }
+
+    fn run(&self, reply: u64, args: &[&str]) {
         let args: Vec<CString> = args.iter().map(|a| c(a)).collect();
         let mut p: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
         p.push(std::ptr::null());
-        if let Err(e) = check(unsafe { mpv_command_async(self.h, 0, p.as_ptr()) }) {
+        if let Err(e) = check(unsafe { mpv_command_async(self.h, reply, p.as_ptr()) }) {
             eprintln!("splash-media: mpv {}: {e}", args[0].to_string_lossy());
+            self.frames.borrow_mut().retain(|f| f.0 != reply);
         }
     }
 
