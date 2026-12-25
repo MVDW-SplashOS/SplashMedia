@@ -29,6 +29,8 @@ so it plays what mpv plays; the window follows GNOME's design.
 - **Player**: controls that go away by themselves, what comes next beside the
   picture, the cover for music, subtitles (also from a file you drop on it), audio tracks,
   chapters (in the seek bar too), speed, repeat, shuffle, pictures of the film.
+- **Saving**: Ctrl+S gives the online video that plays to SplashOS Downloads,
+  whose rules say where it goes and in what quality.
 - Goes on where you stopped, decodes on the graphics card, and is there for
   the media keys and the shell (MPRIS).
 
@@ -74,6 +76,7 @@ as it is.
 | `[`, `]` | slower, faster |
 | `,`, `.` | one picture back, on |
 | Ctrl+D | add to a playlist |
+| Ctrl+S | save the online video, with Downloads |
 | Ctrl+F | search |
 
 | Pictures | |
@@ -103,6 +106,7 @@ as it is.
 | `src/channel.rs` | the page of a channel |
 | `src/web.rs` | yt-dlp: the streams, chapters and subtitles of a page |
 | `src/history.rs` | what you viewed, and where you stopped |
+| `src/save.rs` | saving online videos, with [Downloads](https://github.com/MVDW-SplashOS/SplashDownloads) |
 | `src/prefs.rs` | the settings |
 | `src/mpris.rs` | media keys and the shell |
 | `src/gui.rs` | the window |
@@ -136,7 +140,7 @@ splash_media:
 
 ```sh
 cargo test --lib
-for t in gui online hands eyes app wrong; do
+for t in gui online save hands eyes app wrong; do
   env -u WAYLAND_DISPLAY -u DISPLAY GDK_BACKEND=x11 GTK_A11Y=none GSETTINGS_BACKEND=memory \
     dbus-run-session --config-file=tests/bus.conf -- xvfb-run -a cargo test --test $t
 done
@@ -149,6 +153,7 @@ so would the file manager without `tests/bus.conf`.
 |---|---|
 | `gui` | files of this computer: videos, music, pictures, playlists |
 | `online` | YouTube, with and without an account |
+| `save` | Ctrl+S, with a Downloads that is made up |
 | `hands` | keys, pointer, menus, dialogs and the player, full screen (with `kwin_x11`, when it is there) |
 | `eyes` | the picture viewer |
 | `app` | the program itself, over D-Bus |

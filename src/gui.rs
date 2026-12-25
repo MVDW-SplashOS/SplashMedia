@@ -411,6 +411,10 @@ impl Window {
         self.home.refresh();
     }
 
+    pub fn toast(&self, toast: adw::Toast) {
+        self.toasts.add_toast(toast);
+    }
+
     /// A page of SplashOS Settings.
     fn show_settings(&self, page: &str) {
         let Some(bus) = self.window.application().and_then(|a| a.dbus_connection()) else { return };
@@ -449,6 +453,7 @@ impl Window {
                 lists::add_to_playlist(w, vec![t.clone()]);
             }
         });
+        add("save", &["<Ctrl>s"], |w| w.save_playing());
         add("save-queue", &[], |w| {
             let (all, _) = w.player.tracks_now();
             if !all.is_empty() {
@@ -528,6 +533,9 @@ impl Window {
             w.mini_title.set_label(&n.title);
             if let Some(a) = w.window.lookup_action("channel").and_downcast::<gio::SimpleAction>() {
                 a.set_enabled(!n.channel_id.is_empty());
+            }
+            if let Some(a) = w.window.lookup_action("save").and_downcast::<gio::SimpleAction>() {
+                a.set_enabled(crate::save::online(&n.uri));
             }
             // stopped: nothing to look at any longer
             let had = w.had.replace(!n.uri.is_empty());

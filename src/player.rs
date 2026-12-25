@@ -212,6 +212,9 @@ impl Player {
         more.append_section(None, &repeat);
         let keep = gio::Menu::new();
         keep.append(Some("_Add to Playlist…"), Some("win.add-playing"));
+        let save = gio::MenuItem::new(Some("Sa_ve with Downloads"), Some("win.save"));
+        save.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+        keep.append_item(&save);
         let channel = gio::MenuItem::new(Some("_Go to Channel"), Some("win.channel"));
         channel.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
         keep.append_item(&channel);
