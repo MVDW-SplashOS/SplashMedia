@@ -245,6 +245,27 @@ fn main() {
     assert!(run(None).unwrap_err().contains("not installed"));
     std::env::set_var("PATH", path);
 
+    // streams that are not there yet: it waits, but not for one nobody wants
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let later: web::Ask = Rc::new(move |_, reply| {
+        let page = format!(r#"{{"title":"T","url":"https://one","available_at":{}}}"#, now() + 2.0);
+        glib::idle_add_local_once(move || reply(Ok(page.into_bytes())));
+        None
+    });
+    for stop in [false, true] {
+        let got = Rc::new(Cell::new(None));
+        let (g, start) = (got.clone(), std::time::Instant::now());
+        let job = web::find(&later, "https://site.test/watch", "1080", vec![], move |r| g.set(Some((r.is_ok(), start.elapsed().as_secs_f64()))));
+        settle(200);
+        assert!(got.get().is_none());
+        if stop {
+            job.force_exit();
+        }
+        until("the streams", || got.get().is_some());
+        let (ok, after) = got.get().unwrap();
+        assert!(ok && (after < 1.5) == stop, "{after}");
+    }
+
     w.window.close();
     drop((c, there, p, m, w));
     s.end();

@@ -2,7 +2,7 @@
 //! It is made on this computer (SplashKit's splash-translate, with the
 //! languages of the Translate app); only a language is downloaded, once.
 
-use crate::text::{self, Text};
+use crate::text::Text;
 use crate::viewer::Canvas;
 use adw::subclass::prelude::*;
 use gtk::prelude::*;
@@ -163,15 +163,21 @@ fn language(text: &str) -> Option<&'static str> {
     many.or_else(|| splash_ocr_client::language(text))
 }
 
-/// From which language to which; none when that is not clear, or when there
-/// is nothing to translate or no way to do it. For a thread.
-fn way(text: &str, all: &str, own: &'static str) -> Option<(&'static str, &'static str)> {
-    let from = language(text).or_else(|| language(all)).filter(|l| *l != own)?;
+/// From which language to which, or why not. For a thread.
+fn way(text: &str, all: &str, own: &'static str) -> Result<(&'static str, &'static str), String> {
+    // (a dot, a time)
+    if !text.chars().any(char::is_alphabetic) {
+        return Err("There are no words to translate in this".into());
+    }
+    let from = language(text).or_else(|| language(all)).ok_or("It is not clear what language this is. Selecting more of the text can help.")?;
+    if from == own {
+        return Err(format!("This is {} already", langs::name(own)));
+    }
     let shelf = &translator().shelf;
     if !shelf.can(from, own) {
         let _ = shelf.refresh(false);
     }
-    shelf.can(from, own).then_some((from, own))
+    if shelf.can(from, own) { Ok((from, own)) } else { Err(format!("{} cannot be translated to {} yet", langs::name(from), langs::name(own))) }
 }
 
 fn own() -> &'static str {
@@ -198,11 +204,7 @@ pub fn translate(c: &Canvas, pixels: impl Future<Output = Option<Pixels>> + 'sta
         let current = || me.upgrade().filter(|c| c.imp().shown_text.get() == turn);
         let r: Result<(), String> = async {
             let (words, own) = (texts.join("\n"), own());
-            let found = thread(move || Ok(way(&words, &all, own))).await?;
-            let Some((from, to)) = found else {
-                // Surf asks what language it is, or to which one
-                return text::translate(&texts);
-            };
+            let (from, to) = thread(move || way(&words, &all, own)).await?;
             let missing = translator().shelf.missing(from, to);
             if !missing.is_empty() {
                 say(&format!("Downloading {}…", langs::name(if from == "en" { to } else { from })));
@@ -346,7 +348,9 @@ mod tests {
         assert_eq!(language("Das Betreten der Baustelle ist strengstens verboten"), Some("de"));
         assert_eq!(language("12:30"), None);
         // its own language, and what cannot be told
-        assert_eq!(way("Entering the construction site is strictly prohibited for everyone", "", "en"), None);
-        assert_eq!(way("Menu", "Menu", "en"), None);
+        assert_eq!(way("Entering the construction site is strictly prohibited for everyone", "", "en"), Err(format!("This is {} already", langs::name("en"))));
+        assert!(way("Menu", "Menu", "en").unwrap_err().contains("not clear"));
+        // no words, whatever is around it
+        assert!(way("·", "Das Betreten der Baustelle ist strengstens verboten", "en").unwrap_err().contains("no words"));
     }
 }

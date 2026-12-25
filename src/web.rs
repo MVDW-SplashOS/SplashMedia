@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub type Reply = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
@@ -125,6 +126,10 @@ impl Job {
             p.force_exit();
         }
     }
+
+    fn is_stopped(&self) -> bool {
+        self.0 .1.get()
+    }
 }
 
 /// Asks YouTube, or another site; as the user when YouTube insists.
@@ -235,6 +240,8 @@ pub struct Streams {
     pub channel: String,
     pub channel_id: String,
     pub extras: Extras,
+    /// seconds until the site gives the streams
+    pub wait: f64,
 }
 
 /// What a video has besides picture and sound.
@@ -289,17 +296,41 @@ fn edl(urls: &[String]) -> String {
     }
 }
 
-fn streams(json: &[u8], languages: &[String]) -> Result<Streams, String> {
-    let v: Value = serde_json::from_slice(json).map_err(|_| "The video could not be opened.".to_string())?;
+/// YouTube holds some streams back for a few seconds. The same picture, or
+/// sound, in small parts (HLS) is there at once.
+fn at_once(v: &Value, held: &Value) -> Option<Value> {
+    let none = |f: &Value, what: &str| f[what] == "none";
+    let sound = none(held, "vcodec");
+    // (yt-dlp has the best last)
+    v["formats"].as_array()?.iter().rev().find(|f| {
+        let parts = f["protocol"].as_str().is_some_and(|p| p.starts_with("m3u8")) && f["available_at"].as_f64() <= v["now"].as_f64();
+        let same = if sound { f["language"] == held["language"] || held["language"].is_null() } else { f["height"] == held["height"] && f["fps"].as_f64() == held["fps"].as_f64() && none(f, "acodec") == none(held, "acodec") };
+        parts && none(f, "vcodec") == sound && same && f["url"].is_string()
+    }).cloned()
+}
+
+/// `now`: seconds since 1970.
+fn streams(json: &[u8], languages: &[String], now: f64) -> Result<Streams, String> {
+    let mut v: Value = serde_json::from_slice(json).map_err(|_| "The video could not be opened.".to_string())?;
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let formats = v["requested_formats"].as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
+    let mut formats = v["requested_formats"].as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
+    if v.is_object() {
+        v["now"] = now.into();
+    }
+    let wait = |f: &Value| (f["available_at"].as_f64().unwrap_or(0.0) - now).clamp(0.0, 30.0);
+    for f in formats.iter_mut().filter(|f| wait(f) > 0.0) {
+        if let Some(other) = at_once(&v, f) {
+            *f = other;
+        }
+    }
+    let wait = formats.iter().map(wait).fold(0.0, f64::max);
     let urls: Vec<String> = formats.iter().map(|f| s(&f["url"])).collect();
     // from a site: no local files, no other protocols of mpv
     if urls.is_empty() || !urls.iter().all(|u| u.starts_with("https://") || u.starts_with("http://")) {
         return Err("There is no video on this page.".into());
     }
     let h = &formats[0]["http_headers"];
-    Ok(Streams { source: edl(&urls), title: s(&v["title"]), picture: s(&v["thumbnail"]), agent: s(&h["User-Agent"]), referrer: s(&h["Referer"]), channel: s(if v["channel"].is_string() { &v["channel"] } else { &v["uploader"] }), channel_id: s(&v["channel_id"]), extras: extras(&v, languages) })
+    Ok(Streams { source: edl(&urls), title: s(&v["title"]), picture: s(&v["thumbnail"]), agent: s(&h["User-Agent"]), referrer: s(&h["Referer"]), channel: s(if v["channel"].is_string() { &v["channel"] } else { &v["uploader"] }), channel_id: s(&v["channel_id"]), extras: extras(&v, languages), wait })
 }
 
 pub fn find(ask: &Ask, url: &str, quality: &str, languages: Vec<String>, done: impl FnOnce(Result<Streams, String>) + 'static) -> Job {
@@ -310,7 +341,32 @@ pub fn find(ask: &Ask, url: &str, quality: &str, languages: Vec<String>, done: i
     // (nobody else gets to see that there is a browser with cookies)
     let host = url.split_once("://").map_or("", |(_, r)| r.split(['/', '?', '#', ':']).next().unwrap_or(""));
     let youtube = ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|y| host == *y || host.strip_suffix(y).is_some_and(|h| h.ends_with('.')));
-    ask_site(ask, ["--no-playlist", "--dump-single-json", "--format", &format, "--", url].map(String::from).into(), youtube, move |r| done(r.and_then(|j| streams(&j, &languages))))
+    let stopped: Rc<RefCell<Option<Job>>> = Rc::default();
+    let job = ask_site(ask, ["--no-playlist", "--dump-single-json", "--format", &format, "--", url].map(String::from).into(), youtube, {
+        let stopped = stopped.clone();
+        move |r| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |t| t.as_secs_f64());
+            let r = r.and_then(|j| streams(&j, &languages, now));
+            let wait = r.as_ref().map_or(0.0, |s| s.wait);
+            if wait <= 0.0 {
+                return done(r);
+            }
+            // (until then, or until somebody wants something else)
+            let (until, mut done) = (std::time::Instant::now() + Duration::from_secs_f64(wait), Some((done, r)));
+            glib::timeout_add_local(Duration::from_millis(50), move || {
+                let stopped = stopped.borrow().as_ref().is_some_and(Job::is_stopped);
+                if !stopped && std::time::Instant::now() < until {
+                    return glib::ControlFlow::Continue;
+                }
+                if let Some((done, r)) = done.take() {
+                    done(r);
+                }
+                glib::ControlFlow::Break
+            });
+        }
+    });
+    stopped.replace(Some(job.clone()));
+    job
 }
 
 #[cfg(test)]
@@ -333,11 +389,34 @@ mod tests {
         assert_eq!(v, [Video { url: "https://www.youtube.com/watch?v=1".into(), title: "One".into(), channel: "C".into(), duration: 61.0, picture: "https://i/m".into(), ..Default::default() }]);
         assert!(list(b"nonsense").is_empty());
 
-        let s = streams(br#"{"title":"T","thumbnail":"https://t","requested_formats":[{"url":"https://v","http_headers":{"User-Agent":"UA"}},{"url":"https://a/b"}]}"#, &[]).unwrap();
+        let s = streams(br#"{"title":"T","thumbnail":"https://t","requested_formats":[{"url":"https://v","http_headers":{"User-Agent":"UA"}},{"url":"https://a/b"}]}"#, &[], 0.0).unwrap();
         assert_eq!((s.source.as_str(), s.agent.as_str()), ("edl://!new_stream;!no_clip;!no_chapters;%9%https://v;!new_stream;!no_clip;!no_chapters;%11%https://a/b;", "UA"));
-        assert_eq!(streams(br#"{"title":"T","url":"https://one"}"#, &[]).unwrap().source, "https://one");
-        assert!(streams(br#"{"url":"file:///etc/passwd"}"#, &[]).is_err());
-        assert!(streams(b"{}", &[]).is_err());
+        assert_eq!(streams(br#"{"title":"T","url":"https://one"}"#, &[], 0.0).unwrap().source, "https://one");
+        assert!(streams(br#"{"url":"file:///etc/passwd"}"#, &[], 0.0).is_err());
+        assert!(streams(b"{}", &[], 0.0).is_err());
+    }
+
+    #[test]
+    fn held_back() {
+        let page = |formats: &str| format!(r#"{{"formats":[{formats}],"requested_formats":[
+            {{"url":"https://v","protocol":"https","vcodec":"av01","acodec":"none","height":1080,"fps":25,"available_at":105}},
+            {{"url":"https://a","protocol":"https","vcodec":"none","acodec":"opus","language":"en","available_at":104}}]}}"#);
+        let hls = |url: &str, more: &str| format!(r#"{{"url":"https://{url}","protocol":"m3u8_native",{more}}}"#);
+        let small = hls("p7", r#""vcodec":"vp09","acodec":"none","height":720,"fps":25,"available_at":98"#);
+        let same = hls("p1", r#""vcodec":"vp09","acodec":"none","height":1080,"fps":25.0,"available_at":98"#);
+        let (dutch, sound) = (hls("nl", r#""vcodec":"none","language":"nl""#), hls("en", r#""vcodec":"none","language":"en""#));
+        let get = |formats: &[&String], now| {
+            let s = streams(page(&formats.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(",")).as_bytes(), &[], now).unwrap();
+            (s.source.split("%").filter(|p| p.starts_with("https")).map(|p| p.split(';').next().unwrap().to_string()).collect::<Vec<_>>().join(" "), s.wait)
+        };
+        assert_eq!(get(&[&sound, &dutch, &small, &same], 100.0), ("https://p1 https://en".into(), 0.0));
+        // not a smaller picture, nor another language: rather a moment later
+        assert_eq!(get(&[&dutch, &small], 100.0), ("https://v https://a".into(), 5.0));
+        assert_eq!(get(&[&sound, &small], 100.0), ("https://v https://en".into(), 5.0));
+        // when it is there already, what was asked for
+        assert_eq!(get(&[&sound, &same], 105.0), ("https://v https://a".into(), 0.0));
+        // a clock that is wrong
+        assert_eq!(get(&[], 0.0).1, 30.0);
     }
 
     #[test]

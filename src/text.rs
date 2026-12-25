@@ -117,13 +117,6 @@ pub fn search(words: &str) -> Result<(), String> {
     .map_err(|e| e.message().to_string())
 }
 
-/// Opens the text as a page on this computer. Surf sees what it is for, and
-/// translates it here too; another browser offers what it has for that.
-pub fn translate(paragraphs: &[String]) -> Result<(), String> {
-    let page = ocr::save_page(paragraphs).map_err(|e| e.to_string())?;
-    open(browser().0, &gio::File::for_path(&page).uri()).map_err(|e| e.message().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

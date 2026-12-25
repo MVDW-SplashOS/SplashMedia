@@ -187,10 +187,9 @@ fn main() {
     bar("Copy").emit_clicked();
     assert_eq!(clip(), "two words\nand more");
     bar("Translate").emit_clicked();
-    until("the page to translate", || asked().contains("/splash-ocr/text-"));
-    let page_file = PathBuf::from(asked().trim_start_matches("file://"));
-    assert!(std::fs::read_to_string(&page_file).unwrap().contains("<p dir=\"auto\">two words and more</p>"));
-    std::fs::remove_file(page_file).unwrap();
+    // it is English: Media says so, and no browser opens
+    until("why not", || says(w.window.upcast_ref(), "This is English already"));
+    assert_eq!(asked(), "--search=two");
     // Escape: the selection, and only then the picture
     key_escape(&v.page);
     assert!(v.canvas.selected().is_none() && !v.text_bar.is_visible() && page() == "viewer");
