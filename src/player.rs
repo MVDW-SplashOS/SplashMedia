@@ -94,6 +94,8 @@ pub struct Player {
     looking: RefCell<Option<web::Job>>,
     /// stopped by us: not an error to show
     quiet: Cell<bool>,
+    /// where to start with what is opened next, and which that is
+    from: RefCell<Option<(String, f64)>>,
     /// something is about to open: what mpv says is about the one before
     loading: Cell<bool>,
     syncing: Cell<bool>,
@@ -270,7 +272,7 @@ impl Player {
         page.insert_action_group("player", Some(&actions));
         let p = Rc::new(Player {
             mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), still, controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, curtain, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
-            chapters, chapters_button, names: RefCell::default(), marks, extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), loading: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
+            chapters, chapters_button, names: RefCell::default(), marks, extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), from: RefCell::default(), loading: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
         });
         p.history.enabled.set(p.prefs.borrow().resume);
         p.make_actions();
@@ -315,6 +317,11 @@ impl Player {
             self.mpv.command(&["loadfile", u, "append"]);
             self.mpv.command(&["playlist-move", &(tracks.len() - at + i).to_string(), &i.to_string()]);
         }
+    }
+
+    /// When this is opened next, it plays from there, wherever it was left.
+    pub fn start_at(&self, uri: &str, seconds: f64) {
+        self.from.replace(Some((uri.into(), seconds.max(0.0))));
     }
 
     /// What is playing, and what comes with it.
@@ -473,7 +480,9 @@ impl Player {
         self.position.set(0.0);
         self.quiet.set(false);
         self.extras.take();
-        if let Some(at) = self.history.position(&address) {
+        if let Some((_, at)) = self.from.take().filter(|f| f.0 == address) {
+            self.mpv.set("file-local-options/start", &format!("{at:.2}"));
+        } else if let Some(at) = self.history.position(&address) {
             // a little before, to get into it again
             self.mpv.set("file-local-options/start", &format!("{:.1}", (at - 3.0).max(0.0)));
         }

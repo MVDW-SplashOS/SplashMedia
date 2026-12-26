@@ -90,8 +90,12 @@ pub fn activate(app: &adw::Application) -> Option<Rc<Window>> {
     }
 }
 
-pub fn open(app: &adw::Application, files: &[gio::File]) {
+/// `at`: the first one from there on, in seconds.
+pub fn open(app: &adw::Application, files: &[gio::File], at: Option<f64>) {
     if let Some(w) = activate(app) {
+        if let Some((at, f)) = at.zip(files.first()) {
+            w.player.start_at(&f.uri(), at);
+        }
         w.open_files(files);
     }
 }

@@ -158,6 +158,15 @@ fn main() {
     unsafe { libc::kill(app.id() as i32, 15) };
     assert!(ended(&mut app).success());
     assert!(History::open(s.history.clone()).unfinished().iter().any(|e| e.uri == two && e.position > 20.0), "{:?}", History::open(s.history.clone()).unfinished());
+    // a search opens a film at a moment, wherever it was left: the first
+    // process, and one more
+    let two_path = s.home.join("Videos/Trip/day 3.mkv").display().to_string();
+    let mut app = start(&["--at=50", &two_path]);
+    until("from there", || there() && status() == "Playing" && (50.0..60.0).contains(&at()));
+    assert!(start(&["--at=10.5", &two_path]).wait().unwrap().success());
+    until("from another moment", || status() == "Playing" && (10.5..20.0).contains(&at()));
+    let _ = media(ROOT, "Quit", None);
+    assert!(ended(&mut app).success());
     s.end();
     println!("app: all passed");
 }
