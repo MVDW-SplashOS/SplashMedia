@@ -14,6 +14,7 @@ pub mod playlists;
 pub mod prefs;
 pub mod save;
 pub mod still;
+pub mod tags;
 pub mod text;
 pub mod video;
 pub mod viewer;

@@ -21,6 +21,8 @@ so it plays what mpv plays; the window follows GNOME's design.
   `Music/Playlists`, which other players read too. New ones on YouTube are
   private.
 - **Pictures**: zoom, turn, slideshow, and the other pictures of the folder.
+  The details show the words the search finds a picture by: what is seen in it,
+  and tags of your own, which can be added there (`src/tags.rs`).
   Hold the pointer (or a finger) on something in a picture and it comes off
   it. Or draw around it with the button down, for a part of something, for
   more things together, or when holding takes the wrong one; from close by, or

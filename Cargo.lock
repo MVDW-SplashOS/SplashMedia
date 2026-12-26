@@ -972,6 +972,7 @@ dependencies = [
  "libc",
  "serde_json",
  "splash-ocr-client",
+ "splash-search-client",
  "splash-translate",
  "splash-ui",
  "whatlang",
@@ -981,6 +982,15 @@ dependencies = [
 name = "splash-ocr-client"
 version = "0.1.0"
 source = "git+https://github.com/MVDW-SplashOS/SplashOCR#3d8649efd5ac636ac5c7f9b71fcef6cba330ef4b"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
+name = "splash-search-client"
+version = "0.1.0"
+source = "git+https://github.com/MVDW-SplashOS/SplashSearch#ae34c323fdd2e561c87082dc7cd5b5669b71b388"
 dependencies = [
  "libc",
  "serde_json",

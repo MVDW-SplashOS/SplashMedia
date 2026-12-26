@@ -1209,9 +1209,13 @@ impl Viewer {
         bar.add_top_bar(&adw::HeaderBar::new());
         list.set_margin_start(12);
         list.set_margin_end(12);
-        list.set_margin_bottom(18);
-        list.set_valign(gtk::Align::Start);
-        bar.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).child(&list).build()));
+        let all = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).valign(gtk::Align::Start).margin_bottom(18).build();
+        all.append(&list);
+        let tags = crate::tags::group(&path);
+        tags.set_margin_start(12);
+        tags.set_margin_end(12);
+        all.append(&tags);
+        bar.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).child(&all).build()));
         adw::Dialog::builder().title("Details").content_width(400).child(&bar).build().present(Some(&self.page));
     }
 

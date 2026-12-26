@@ -33,6 +33,8 @@ fn main() {
     let says_this = s.home.join("says.json");
     std::fs::write(&says_this, format!(r#"{{"width": 1600, "height": 1000, "lines": [{}, {}]}}"#, line("two words", 200), line("and more", 320))).unwrap();
     std::env::set_var("SPLASH_OCR", script("ocr", &format!("head -c 200 | head -5 > {0}/asked; cat > /dev/null; sleep 0.3; cat {0}/says.json", s.home.display())));
+    let many = (0..40).map(|i| format!("tag {i}")).collect::<Vec<_>>().join("\n");
+    std::env::set_var("SPLASH_SEARCH", script("search", &format!("printf '%s' \"$*\" > {}/tags-asked; printf 'park bench\n{}\n'", s.home.display(), many)));
     let surf = script("surf", &format!("printf '%s' \"$1\" > {0}/surf.part; mv {0}/surf.part {0}/surf-asked", s.home.display()));
     let apps = s.home.join(".data/applications");
     std::fs::create_dir_all(&apps).unwrap();
@@ -236,6 +238,36 @@ fn main() {
     until("the details", || dialog().is_some_and(|d| says(d.upcast_ref(), "320 × 240") && says(d.upcast_ref(), "a 3.gif")));
     settle(200);
     shot(&w.window, "details");
+    // the words it is found by: those that are seen in it, and one's own
+    until("what is seen", || dialog().is_some_and(|d| says(d.upcast_ref(), "Seen in the picture") && says(d.upcast_ref(), "park bench")));
+    assert!(std::fs::read_to_string(s.home.join("tags-asked")).unwrap().ends_with("a 3.gif"));
+    let tags = || every::<gtk::Box>(&dialog().unwrap()).into_iter().filter(|b| b.has_css_class("own")).count();
+    let seen = || every::<gtk::Label>(&dialog().unwrap()).into_iter().filter(|b| b.has_css_class("tag")).count();
+    assert_eq!((tags(), seen()), (0, 24));
+    assert!(click(dialog().unwrap().upcast_ref(), "Show All 41"));
+    assert_eq!(seen(), 41);
+    let entry = every::<adw::EntryRow>(&dialog().unwrap()).remove(0);
+    let three = trip.join("a 3.gif");
+    let was = std::fs::read(&three).unwrap();
+    for (typed, now) in [("Oma's garden", 1), ("holiday, 2026", 3), ("HOLIDAY", 3)] {
+        entry.set_text(typed);
+        every::<gtk::Button>(&entry).into_iter().find(|b| b.tooltip_text().as_deref() == Some("Add")).unwrap().emit_clicked();
+        assert_eq!((tags(), entry.text().as_str()), (now, ""), "{typed}");
+    }
+    settle(200);
+    // each in its place: none over another, none outside
+    let bounds: Vec<_> = every::<gtk::Label>(&dialog().unwrap()).into_iter().filter(|b| b.has_css_class("tag")).map(|l| l.compute_bounds(&l.parent().unwrap()).unwrap()).collect();
+    for (i, a) in bounds.iter().enumerate() {
+        assert!(a.x() >= 0.0 && bounds[..i].iter().all(|b| a.intersection(b).is_none()), "{i}: {a:?}");
+    }
+    let scroll = every::<gtk::ScrolledWindow>(&dialog().unwrap()).remove(0).vadjustment();
+    scroll.set_value(scroll.upper());
+    shot(&w.window, "details-tags");
+    assert_eq!(splash_search_client::own_tags(&three), ["Oma's garden", "holiday", "2026"]);
+    let away = every::<gtk::Button>(&dialog().unwrap()).into_iter().find(|b| b.tooltip_text().as_deref() == Some("Remove")).unwrap();
+    away.emit_clicked();
+    assert_eq!((tags(), splash_search_client::own_tags(&three).len()), (2, 2));
+    assert_eq!(std::fs::read(&three).unwrap(), was);
     dialog().unwrap().force_close();
     gone();
     // the file manager, made up
