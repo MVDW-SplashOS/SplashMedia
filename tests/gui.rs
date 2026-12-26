@@ -184,7 +184,7 @@ fn main() {
     until("the other song", || p.now.borrow().title == "Other" && p.now.borrow().last);
     until("two rows", || p.list.row_at_index(1).is_some_and(|r| r.is_selected()) && p.list.row_at_index(2).is_none());
     until("it is heard", || p.position.get() > 1.0);
-    until("its cover", || p.cover.paintable().is_some() && p.now.borrow().picture.ends_with("cover.jpg"));
+    until("its cover", || p.cover.paintable().is_some() && p.now.borrow().art.ends_with("cover.jpg"));
     assert!(p.music.is_visible());
     shot(&w.window, "music");
     p.page.set_show_sidebar(false);

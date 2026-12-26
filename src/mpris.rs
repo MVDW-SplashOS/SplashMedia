@@ -56,8 +56,8 @@ fn metadata(n: &Now) -> glib::Variant {
         if !n.album.is_empty() {
             m.insert("xesam:album", n.album.to_variant());
         }
-        if !n.picture.is_empty() {
-            m.insert("mpris:artUrl", n.picture.to_variant());
+        if !n.art.is_empty() {
+            m.insert("mpris:artUrl", n.art.to_variant());
         }
     }
     m.to_variant()

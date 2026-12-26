@@ -33,6 +33,8 @@ pub struct Now {
     pub channel: String,
     pub channel_id: String,
     pub picture: String,
+    /// a file: address with a picture of it, for the shell
+    pub art: String,
     pub duration: f64,
     pub playing: bool,
     pub video: bool,
@@ -480,6 +482,7 @@ impl Player {
         self.position.set(0.0);
         self.quiet.set(false);
         self.extras.take();
+        self.cover_of.take();
         if let Some((_, at)) = self.from.take().filter(|f| f.0 == address) {
             self.mpv.set("file-local-options/start", &format!("{at:.2}"));
         } else if let Some(at) = self.history.position(&address) {
@@ -784,14 +787,15 @@ impl Player {
         self.now.borrow_mut().video = video;
         let music = !video && !all.is_empty() && self.playing_something();
         self.music.set_visible(music);
-        if music {
+        if !all.is_empty() && self.playing_something() {
             self.show_cover();
         }
         self.tell();
         self.poke();
     }
 
-    /// The cover of what is heard, here and in the shell.
+    /// The cover of what is heard, here and in the shell; the shell also shows
+    /// one of a video.
     fn show_cover(self: &Rc<Self>) {
         let (address, picture) = (self.now.borrow().uri.clone(), self.now.borrow().picture.clone());
         if self.cover_of.replace(address.clone()) == address {
@@ -802,15 +806,16 @@ impl Player {
             let a = address.clone();
             let found = gio::spawn_blocking(move || match gio::File::for_uri(&a).path() {
                 Some(p) => library::picture(&p, false),
-                None => library::download(&picture),
-            }).await.ok().flatten();
+                // the history may know a file
+                None => gio::File::for_uri(&picture).path().or_else(|| library::download(&picture)),
+            }.and_then(|f| Some((gdk::Texture::from_filename(&f).ok()?, f)))).await.ok().flatten();
             let Some(p) = me.upgrade().filter(|p| *p.cover_of.borrow() == address) else { return };
-            let t = found.as_ref().and_then(|f| gdk::Texture::from_filename(f).ok());
-            p.cover.set_paintable(t.as_ref());
-            p.backdrop.set_paintable(t.as_ref());
+            let t = found.as_ref().map(|f| &f.0);
+            p.cover.set_paintable(t);
+            p.backdrop.set_paintable(t);
             p.note.set_visible(t.is_none());
-            if let Some(f) = found.filter(|_| t.is_some() && p.now.borrow().uri == address) {
-                p.now.borrow_mut().picture = gio::File::for_path(f).uri().into();
+            if let Some((_, f)) = found.filter(|_| p.now.borrow().uri == address) {
+                p.now.borrow_mut().art = gio::File::for_path(f).uri().into();
                 p.tell();
             }
         });

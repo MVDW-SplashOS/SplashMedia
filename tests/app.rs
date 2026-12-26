@@ -101,6 +101,8 @@ fn main() {
     until("the one before", || title() == playing);
     media(PLAYER, "OpenUri", Some((&two,).to_variant())).unwrap();
     until("another", || title() == "day 3" && at() > 0.2);
+    // a still of it, for the media card of the shell
+    until("its picture", || find(&get(PLAYER, "Metadata"), "mpris:artUrl").and_then(|u| u.get::<String>()).and_then(|u| gio::File::for_uri(&u).path()).is_some_and(|f| std::fs::read(f).is_ok_and(|b| b.starts_with(&[0xff, 0xd8]))));
     media(PLAYER, "OpenUri", Some(("av://lavfi:testsrc",).to_variant())).unwrap();
     media(PLAYER, "PlayPause", None).unwrap();
     until("it waits", || status() == "Paused");
