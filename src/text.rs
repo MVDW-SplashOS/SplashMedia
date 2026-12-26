@@ -27,7 +27,7 @@ pub fn unturned(p: [f64; 2], size: (f64, f64), turn: Turn) -> [f64; 2] {
 }
 
 /// The pixels as the picture is held: width, height, and 4 bytes for each.
-fn held(pixels: &[u8], (w, h): (usize, usize), turn: Turn) -> (usize, usize, Vec<u8>) {
+pub fn held(pixels: &[u8], (w, h): (usize, usize), turn: Turn) -> (usize, usize, Vec<u8>) {
     if turn == Turn::default() {
         return (w, h, pixels.to_vec());
     }
@@ -105,6 +105,11 @@ fn browser() -> (Option<gio::AppInfo>, bool) {
     let app = gio::AppInfo::default_for_uri_scheme("https");
     let surf = app.as_ref().is_some_and(|a| a.id().is_some_and(|i| i == "com.splashos.Surf.desktop"));
     (app, surf)
+}
+
+/// Opens a page in the browser.
+pub fn show_page(uri: &str) -> Result<(), String> {
+    open(browser().0, uri).map_err(|e| e.message().to_string())
 }
 
 /// Looks the words up: Surf with the search engine that is set there.

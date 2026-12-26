@@ -3,6 +3,7 @@
 use crate::image::{self, Picture, Turn};
 use crate::access::Access;
 use crate::lens::{self, Laid};
+use crate::lift::{self, Lifted, Table};
 use crate::text::{self, Spot, Text};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -19,6 +20,14 @@ const LOOK: Duration = Duration::from_millis(400);
 /// Full screen: the controls go after this.
 const AWAY: Duration = Duration::from_millis(2500);
 const CLOSEST: f64 = 20.0;
+/// The pointer is down this long without a move: perhaps it is holding on to
+/// something. (GTK says so after half a second; until then the picture can be
+/// looked at.)
+const PERHAPS: Duration = Duration::from_millis(150);
+/// A move, and not only an unsteady hand.
+const MOVED: f64 = 8.0;
+/// The program that cuts stays this long for another object.
+const TIDY: Duration = Duration::from_secs(60);
 
 mod imp {
     use super::*;
@@ -49,6 +58,8 @@ mod imp {
         pub pointed: Cell<Option<usize>>,
         /// one is being made
         pub busy: Cell<bool>,
+        /// the object that came off the picture (lift.rs)
+        pub lifted: RefCell<Option<Lifted>>,
         /// counts what `text` was
         pub shown_text: Cell<u32>,
     }
@@ -85,6 +96,7 @@ mod imp {
             let (scale, turn, (x, y)) = (me.scale(), self.turn.get(), self.pan.get());
             let (w, h) = ((w * scale) as f32, (h * scale) as f32);
             s.translate(&graphene::Point::new((me.width() as f64 / 2.0 + x) as f32, (me.height() as f64 / 2.0 + y) as f32));
+            s.save();
             s.rotate(90.0 * turn.quarters as f32);
             if turn.mirrored {
                 s.scale(-1.0, 1.0);
@@ -101,6 +113,10 @@ mod imp {
                 self.laid.borrow().iter().for_each(|l| l.paint(s));
                 s.restore();
                 me.draw_text(s, text, scale);
+            }
+            s.restore();
+            if let Some(l) = &*self.lifted.borrow() {
+                l.paint(s, if turn.quarters % 2 == 1 { (h, w) } else { (w, h) }, scale as f32);
             }
         }
 
@@ -147,6 +163,7 @@ impl Canvas {
         i.pan.set((0.0, 0.0));
         i.turn.set(p.as_ref().map_or(Turn::default(), |p| p.turn));
         i.picture.replace(p);
+        i.lifted.replace(None);
         self.show_text(None);
         self.next_frame();
         self.queue_draw();
@@ -211,13 +228,39 @@ impl Canvas {
         self.imp().text.borrow().clone()
     }
 
-    /// The place in the picture that is at this place of the widget.
+    /// The place in the picture, as it is held, that is at this place of the
+    /// widget.
+    pub fn in_held(&self, x: f64, y: f64) -> (f64, f64) {
+        let ((w, h), scale, (px, py)) = (self.size(), self.scale(), self.imp().pan.get());
+        ((x - self.width() as f64 / 2.0 - px) / scale + w / 2.0, (y - self.height() as f64 / 2.0 - py) / scale + h / 2.0)
+    }
+
+    pub fn lift(&self, what: Option<Lifted>) {
+        let rises = what.as_ref().is_some_and(Lifted::rises);
+        self.imp().lifted.replace(what);
+        self.queue_draw();
+        if rises {
+            self.add_tick_callback(|c, _| {
+                c.queue_draw();
+                if c.imp().lifted.borrow().as_ref().is_some_and(Lifted::rises) { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+            });
+        }
+    }
+
+    pub fn lifted(&self) -> Option<Lifted> {
+        self.imp().lifted.borrow().clone()
+    }
+
+    pub fn over_lifted(&self, x: f64, y: f64) -> bool {
+        self.imp().lifted.borrow().as_ref().is_some_and(|l| l.over(self.in_held(x, y)))
+    }
+
+    /// The same in the picture itself.
     pub fn in_picture(&self, x: f64, y: f64) -> [f64; 2] {
-        let i = self.imp();
-        let ((w, h), scale, (px, py)) = (self.size(), self.scale(), i.pan.get());
-        let held = [(x - self.width() as f64 / 2.0 - px) / scale + w / 2.0, (y - self.height() as f64 / 2.0 - py) / scale + h / 2.0];
-        let turn = i.turn.get();
-        text::unturned(held, if turn.quarters % 2 == 1 { (h, w) } else { (w, h) }, turn)
+        let (w, h) = self.size();
+        let (hx, hy) = self.in_held(x, y);
+        let turn = self.imp().turn.get();
+        text::unturned([hx, hy], if turn.quarters % 2 == 1 { (h, w) } else { (w, h) }, turn)
     }
 
     /// The other way: where a place of the picture is.
@@ -360,11 +403,28 @@ impl Canvas {
 
 /// Above the controls, while text is selected: copy, search, translate.
 pub fn text_bar() -> (gtk::Revealer, [gtk::Button; 3]) {
-    let words = |label: &str, tip: &str| gtk::Button::builder().label(label).tooltip_text(tip).css_classes(["flat"]).valign(gtk::Align::Center).build();
-    let all = [words("Copy", "Ctrl+C"), words("Search", "Search the Web"), words("Translate", "In the Picture")];
-    let with_text = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass", "with-text"]).halign(gtk::Align::Center).margin_bottom(8).build();
-    all.iter().for_each(|b| with_text.append(b));
-    (gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).child(&with_text).visible(false).halign(gtk::Align::Center).build(), all)
+    buttons([("Copy", "Ctrl+C"), ("Search", "Search the Web"), ("Translate", "In the Picture")])
+}
+
+fn buttons(all: [(&str, &str); 3]) -> (gtk::Revealer, [gtk::Button; 3]) {
+    let all = all.map(|(label, tip)| gtk::Button::builder().label(label).tooltip_text(tip).css_classes(["flat"]).valign(gtk::Align::Center).build());
+    let row = gtk::Box::builder().spacing(6).css_classes(["controls", "liquid-glass", "with-text"]).halign(gtk::Align::Center).margin_bottom(8).build();
+    all.iter().for_each(|b| row.append(b));
+    (gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).child(&row).visible(false).halign(gtk::Align::Center).build(), all)
+}
+
+/// What is going on with the object under the pointer.
+#[derive(Default)]
+struct Hold {
+    table: RefCell<Option<Table>>,
+    perhaps: RefCell<Option<glib::SourceId>>,
+    tidy: RefCell<Option<glib::SourceId>>,
+    /// counts what was asked: only the last answer counts
+    asked: Cell<u32>,
+    /// the pointer is down since it held on to something
+    down: Cell<bool>,
+    /// what is lifted, as a file for a drag
+    file: RefCell<Option<PathBuf>>,
 }
 
 type Read = Result<Picture, String>;
@@ -394,6 +454,8 @@ pub struct Viewer {
     hide: RefCell<Option<glib::SourceId>>,
     pointer: Cell<(f64, f64)>,
     more: gtk::MenuButton,
+    pub lift_bar: gtk::Revealer,
+    hold: Hold,
     /// "Text in Picture"
     pub text_bar: gtk::Revealer,
     /// a picture just came: its text is read when it stays
@@ -437,7 +499,9 @@ impl Viewer {
         }
         let (text_bar, [copy, search, translate]) = text_bar();
         let bars = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let (lift_bar, lift_buttons) = buttons([("Copy", "Ctrl+C"), ("Save…", "Ctrl+S"), ("Look Up Online", "Sends the Cut-out to Google Lens")]);
         bars.append(&text_bar);
+        bars.append(&lift_bar);
         bars.append(&panel);
         let controls = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::Crossfade).reveal_child(true).child(&bars).valign(gtk::Align::End).halign(gtk::Align::Center).build();
 
@@ -451,10 +515,11 @@ impl Viewer {
         page.set_child(Some(&over));
 
         let v = Rc::new(Viewer {
-            page, canvas, back, fullscreen, title, percent, slides, files: RefCell::default(), at: Cell::new(0), seconds: Cell::new(5), controls, header, previous, next, failed, busy, ready: RefCell::default(), reading: RefCell::default(), timer: RefCell::default(), hide: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), more, text_bar, said: RefCell::default(), look: RefCell::default(), wanted: RefCell::default(),
+            page, canvas, back, fullscreen, title, percent, slides, files: RefCell::default(), at: Cell::new(0), seconds: Cell::new(5), controls, header, previous, next, failed, busy, ready: RefCell::default(), reading: RefCell::default(), timer: RefCell::default(), hide: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), more, lift_bar, hold: Hold::default(), text_bar, said: RefCell::default(), look: RefCell::default(), wanted: RefCell::default(),
         });
         v.wire(&over, &out, &closer, &turn);
         v.wire_text(&copy, &search, &translate);
+        v.wire_lift(lift_buttons);
         v
     }
 
@@ -598,7 +663,7 @@ impl Viewer {
             let Some(v) = me.upgrade() else { return };
             v.hide.replace(None);
             let over = |w: &gtk::Revealer| w.state_flags().contains(gtk::StateFlags::PRELIGHT);
-            if !v.is_full() || v.more.is_active() || v.canvas.selected().is_some() || over(&v.controls) || over(&v.header) {
+            if !v.is_full() || v.more.is_active() || v.canvas.selected().is_some() || v.canvas.lifted().is_some() || over(&v.controls) || over(&v.header) {
                 return;
             }
             v.controls.set_reveal_child(false);
@@ -645,6 +710,7 @@ impl Viewer {
             t.remove();
         }
         self.wanted.borrow().store(false, Relaxed);
+        self.clear_table();
         self.canvas.show_text(None);
         self.show_bar();
     }
@@ -757,11 +823,244 @@ impl Viewer {
         }));
     }
 
-    /// Escape: first what is selected goes.
+    /// Escape: first what is selected, or came off the picture, goes.
     pub fn leave_text(&self) -> bool {
+        if self.canvas.lifted().is_some() {
+            self.put_back();
+            return true;
+        }
         let some = self.canvas.selected().is_some();
         self.select(None);
         some
+    }
+
+    fn turn(&self) {
+        self.clear_table();
+        self.canvas.turn(1);
+        self.show_percent();
+    }
+
+    // ---- an object of the picture (lift.rs)
+
+    fn show_lift_bar(&self) {
+        let some = self.canvas.lifted().is_some();
+        self.lift_bar.set_visible(some);
+        self.lift_bar.set_reveal_child(some);
+    }
+
+    /// The object goes back into the picture.
+    pub fn put_back(&self) {
+        self.hold.asked.set(self.hold.asked.get().wrapping_add(1));
+        self.hold.file.replace(None);
+        self.canvas.lift(None);
+        self.show_lift_bar();
+    }
+
+    /// Another picture, or held in another way.
+    fn clear_table(&self) {
+        for t in [&self.hold.perhaps, &self.hold.tidy] {
+            if let Some(t) = t.take() {
+                t.remove();
+            }
+        }
+        self.hold.down.set(false);
+        self.hold.table.replace(None);
+        self.put_back();
+    }
+
+    /// The picture that can be cut now, on its table.
+    fn table(self: &Rc<Self>) -> Option<(gdk::Texture, Table)> {
+        let still = self.canvas.picture().is_some_and(|p| p.frames.len() == 1);
+        let (texture, turn) = self.canvas.shown().filter(|_| still && lift::available())?;
+        if let Some(t) = self.hold.tidy.take() {
+            t.remove();
+        }
+        let me = Rc::downgrade(self);
+        self.hold.tidy.replace(Some(glib::timeout_add_local_once(TIDY, move || {
+            if let Some(v) = me.upgrade() {
+                v.hold.tidy.replace(None);
+                v.hold.table.replace(None);
+            }
+        })));
+        let table = self.hold.table.borrow_mut().get_or_insert_with(|| Table::new(turn)).clone();
+        Some((texture, table))
+    }
+
+    /// The pointer went down.
+    fn perhaps_hold(self: &Rc<Self>) {
+        let me = Rc::downgrade(self);
+        let t = glib::timeout_add_local_once(PERHAPS, move || {
+            let Some(v) = me.upgrade() else { return };
+            v.hold.perhaps.replace(None);
+            if let Some((texture, table)) = v.table() {
+                gio::spawn_blocking(move || {
+                    if let Err(e) = table.prepare(&texture) {
+                        eprintln!("cut-out: {e}");
+                    }
+                });
+            }
+        });
+        if let Some(t) = self.hold.perhaps.replace(Some(t)) {
+            t.remove();
+        }
+    }
+
+    fn no_hold(&self) {
+        if let Some(t) = self.hold.perhaps.take() {
+            t.remove();
+        }
+    }
+
+    /// It is held on what is at this place: that comes off. Nothing happens
+    /// where there is no object.
+    pub fn hold(self: &Rc<Self>, x: f64, y: f64) {
+        let at = self.canvas.in_held(x, y);
+        let (w, h) = self.canvas.size();
+        if !(0.0..w).contains(&at.0) || !(0.0..h).contains(&at.1) {
+            return;
+        }
+        let Some((texture, table)) = self.table() else { return };
+        self.slides.set_active(false);
+        self.put_back();
+        self.hold.down.set(true);
+        let asked = self.hold.asked.get();
+        let (send, pieces) = async_channel::unbounded();
+        gio::spawn_blocking(move || {
+            let r = table.cut(&texture, at, |p| {
+                let _ = send.send_blocking(p);
+            });
+            if let Err(e) = r {
+                eprintln!("cut-out: {e}");
+            }
+        });
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            while let Ok(p) = pieces.recv().await {
+                let Some(v) = me.upgrade().filter(|v| v.hold.asked.get() == asked) else { return };
+                v.select(None);
+                let l = Lifted::new(p, v.canvas.lifted().as_ref());
+                v.canvas.lift(Some(l));
+                v.show_lift_bar();
+                v.poke();
+            }
+            // as sharp as it gets
+            let Some((v, l)) = me.upgrade().filter(|v| v.hold.asked.get() == asked).and_then(|v| v.canvas.lifted().map(|l| (v, l))) else { return };
+            let name = lift::name(v.current().as_deref());
+            drop(v);
+            let file = gio::spawn_blocking(move || lift::file(&l.texture, &name)).await.ok().flatten();
+            if let Some(v) = me.upgrade().filter(|v| v.hold.asked.get() == asked) {
+                v.hold.file.replace(file);
+            }
+        });
+    }
+
+    /// What is lifted goes along with the pointer, to another window.
+    fn carry(&self, g: &gtk::GestureDrag, by: (f64, f64)) {
+        let (Some(l), Some(surface), Some(device)) = (self.canvas.lifted(), self.canvas.native().and_then(|n| n.surface()), g.current_event_device()) else { return };
+        let mut all = vec![gdk::ContentProvider::for_value(&l.texture.to_value())];
+        if let Some(f) = &*self.hold.file.borrow() {
+            all.insert(0, gdk::ContentProvider::for_value(&gdk::FileList::from_array(&[gio::File::for_path(f)]).to_value()));
+        }
+        g.set_state(gtk::EventSequenceState::Denied);
+        let Some(drag) = gdk::Drag::begin(&surface, &device, &gdk::ContentProvider::new_union(&all), gdk::DragAction::COPY, -by.0, -by.1) else { return };
+        if let Some(i) = l.icon() {
+            gtk::DragIcon::set_from_paintable(&drag, &i, i.intrinsic_width() / 2, i.intrinsic_height() / 2);
+        }
+        self.put_back();
+        // (the drag is over once nobody has it any longer)
+        let kept = RefCell::new(Some(drag.clone()));
+        drag.connect_dnd_finished(move |_| {
+            kept.take();
+        });
+    }
+
+    fn save_lifted(self: &Rc<Self>) {
+        let Some(l) = self.canvas.lifted() else { return };
+        let dialog = gtk::FileDialog::builder().title("Save Cut-out").initial_name(lift::name(self.current().as_deref())).build();
+        if let Some(d) = glib::user_special_dir(glib::UserDirectory::Pictures) {
+            dialog.set_initial_folder(Some(&gio::File::for_path(d)));
+        }
+        let (me, window) = (Rc::downgrade(self), self.page.root().and_downcast::<gtk::Window>());
+        glib::spawn_future_local(async move {
+            let Ok(to) = dialog.save_future(window.as_ref()).await else { return };
+            if let Some(v) = me.upgrade() {
+                v.save_to(l, to);
+            }
+        });
+    }
+
+    pub fn save_to(self: &Rc<Self>, l: Lifted, to: gio::File) {
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(move || to.replace_contents(&l.texture.save_to_png_bytes(), None, false, gio::FileCreateFlags::NONE, gio::Cancellable::NONE)).await;
+            let Some(v) = me.upgrade() else { return };
+            match r {
+                Ok(Ok(_)) => {
+                    v.put_back();
+                    v.say("Cut-out Saved");
+                }
+                Ok(Err(e)) => v.say(e.message()),
+                Err(_) => v.say("Saving it failed"),
+            }
+        });
+    }
+
+    fn look_up(self: &Rc<Self>) {
+        let Some(l) = self.canvas.lifted() else { return };
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(move || lift::asking(&l.texture)).await.unwrap_or_else(|_| Err("Looking it up failed".into()));
+            let Some(v) = me.upgrade() else { return };
+            match r.and_then(|uri| text::show_page(&uri)) {
+                Ok(()) => v.put_back(),
+                Err(e) => v.say(&e),
+            }
+        });
+    }
+
+    fn wire_lift(self: &Rc<Self>, buttons: [gtk::Button; 3]) {
+        let all: [fn(&Rc<Viewer>); 3] = [|v| v.copy(), Viewer::save_lifted, Viewer::look_up];
+        let actions = gio::SimpleActionGroup::new();
+        for ((b, name), f) in buttons.into_iter().zip(["copy", "save", "look-up"]).zip(all) {
+            let a = gio::SimpleAction::new(name, None);
+            let me = Rc::downgrade(self);
+            a.connect_activate(move |_, _| {
+                if let Some(v) = me.upgrade() {
+                    f(&v);
+                }
+            });
+            actions.add_action(&a);
+            b.set_action_name(Some(&format!("lift.{name}")));
+        }
+        self.page.insert_action_group("lift", Some(&actions));
+
+        let long = gtk::GestureLongPress::new();
+        let me = Rc::downgrade(self);
+        long.connect_begin(move |_, _| {
+            if let Some(v) = me.upgrade() {
+                v.perhaps_hold();
+            }
+        });
+        let me = Rc::downgrade(self);
+        long.connect_cancelled(move |_| {
+            if let Some(v) = me.upgrade() {
+                v.no_hold();
+            }
+        });
+        let me = Rc::downgrade(self);
+        long.connect_end(move |_, _| {
+            if let Some(v) = me.upgrade() {
+                v.no_hold();
+            }
+        });
+        let me = Rc::downgrade(self);
+        long.connect_pressed(move |_, x, y| {
+            // (on what is lifted already: it is dragged)
+            if let Some(v) = me.upgrade().filter(|v| !v.canvas.over_lifted(x, y)) {
+                v.hold(x, y);
+            }
+        });
+        self.canvas.add_controller(long);
     }
 
     fn middle(&self, x: f64, y: f64) -> (f64, f64) {
@@ -819,6 +1118,11 @@ impl Viewer {
     }
 
     fn copy(&self) {
+        if let Some(l) = self.canvas.lifted() {
+            let _ = self.page.clipboard().set_content(Some(&gdk::ContentProvider::for_value(&l.texture.to_value())));
+            self.put_back();
+            return self.say("Cut-out Copied");
+        }
         if self.canvas.selected().is_some() {
             return self.copy_words();
         }
@@ -853,8 +1157,7 @@ impl Viewer {
                 self.show_percent();
             }
             gdk::Key::r => {
-                self.canvas.turn(1);
-                self.show_percent();
+                self.turn();
             }
             gdk::Key::F5 => self.slides.set_active(!self.slides.is_active()),
             gdk::Key::Delete => self.trash(),
@@ -879,8 +1182,7 @@ impl Viewer {
         on(closer, |v| v.zoom(1.25, (0.0, 0.0)));
         on(&self.percent, |v| v.fit_or_full((0.0, 0.0)));
         on(turn, |v| {
-            v.canvas.turn(1);
-            v.show_percent();
+            v.turn();
         });
         let me = Rc::downgrade(self);
         self.slides.connect_toggled(move |b| {
@@ -971,6 +1273,12 @@ impl Viewer {
         let me = Rc::downgrade(self);
         drag.connect_drag_begin(move |_, x, y| {
             if let Some(v) = me.upgrade() {
+                v.hold.down.set(false);
+                if v.canvas.over_lifted(x, y) {
+                    v.hold.down.set(true);
+                    return;
+                }
+                v.put_back();
                 v.canvas.drag_from(x, y);
                 v.show_bar();
                 v.canvas.grab_focus();
@@ -980,6 +1288,17 @@ impl Viewer {
         drag.connect_drag_update(move |g, dx, dy| {
             if let Some(v) = me.upgrade() {
                 let (x, y) = g.start_point().unwrap_or_default();
+                if v.hold.down.get() {
+                    if dx.hypot(dy) < MOVED {
+                        return;
+                    }
+                    v.hold.down.set(false);
+                    if v.canvas.lifted().is_some() {
+                        return v.carry(g, (dx, dy));
+                    }
+                    // gone on before it came off
+                    v.put_back();
+                }
                 v.canvas.drag_to((x, y), (x + dx, y + dy));
                 v.show_bar();
             }
@@ -988,7 +1307,10 @@ impl Viewer {
         drag.connect_drag_end(move |g, dx, dy| {
             // a finger over a whole picture: the next one
             let touch = g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
-            if let Some(v) = me.upgrade().filter(|v| touch && v.canvas.imp().from.get().1.is_none() && v.canvas.fits() && dx.abs() > 80.0 && dx.abs() > dy.abs() * 2.0) {
+            if let Some(v) = me.upgrade() {
+                v.hold.down.set(false);
+            }
+            if let Some(v) = me.upgrade().filter(|v| touch && v.canvas.lifted().is_none() && v.canvas.imp().from.get().1.is_none() && v.canvas.fits() && dx.abs() > 80.0 && dx.abs() > dy.abs() * 2.0) {
                 v.step(if dx < 0.0 { 1 } else { -1 });
             }
         });

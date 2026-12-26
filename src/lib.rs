@@ -4,6 +4,7 @@ pub mod history;
 pub mod home;
 pub mod image;
 pub mod lens;
+pub mod lift;
 pub mod library;
 pub mod lists;
 pub mod mpris;

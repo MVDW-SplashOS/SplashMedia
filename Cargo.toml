@@ -41,6 +41,11 @@ path = "tests/eyes.rs"
 harness = false
 
 [[test]]
+name = "lift"
+path = "tests/lift.rs"
+harness = false
+
+[[test]]
 name = "app"
 path = "tests/app.rs"
 harness = false

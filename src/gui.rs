@@ -615,6 +615,10 @@ impl Window {
                 let _ = v.page.activate_action("viewer.copy", None);
                 return glib::Propagation::Stop;
             }
+            if mods.contains(gdk::ModifierType::CONTROL_MASK) && key.to_lower() == gdk::Key::s && v.canvas.lifted().is_some() {
+                let _ = v.page.activate_action("lift.save", None);
+                return glib::Propagation::Stop;
+            }
             if mods.contains(gdk::ModifierType::CONTROL_MASK) && key.to_lower() == gdk::Key::a {
                 v.select_all();
                 return glib::Propagation::Stop;
@@ -636,7 +640,11 @@ impl Window {
 
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let me = Rc::downgrade(self);
-        drop.connect_drop(move |_, v, _, _| {
+        drop.connect_drop(move |t, v, _, _| {
+            // (an object of the picture that is let go here again)
+            if t.current_drop().is_some_and(|d| d.drag().is_some()) {
+                return false;
+            }
             let (Some(w), Ok(files)) = (me.upgrade(), v.get::<gdk::FileList>()) else { return false };
             w.open_files(&files.files());
             true

@@ -313,6 +313,12 @@ impl Canvas {
             items.iter().for_each(|(label, name)| s.append(Some(label), Some(&format!("text.{name}"))));
             menu.append_section(None, &s);
         };
+        if self.over_lifted(x, y) {
+            for (label, name) in [("Copy", "copy"), ("Save…", "save"), ("Look Up Online", "look-up")] {
+                menu.append(Some(label), Some(&format!("lift.{name}")));
+            }
+            return menu;
+        }
         let at = self.laid_at(x, y);
         self.imp().pointed.set(at);
         if at.is_some() {

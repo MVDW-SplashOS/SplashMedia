@@ -21,6 +21,10 @@ so it plays what mpv plays; the window follows GNOME's design.
   `Music/Playlists`, which other players read too. New ones on YouTube are
   private.
 - **Pictures**: zoom, turn, slideshow, and the other pictures of the folder.
+  Hold the pointer (or a finger) on something in a picture and it comes off
+  it: copy it, save it without its background, drag it into another window, or
+  look it up online. It is found on this computer (`splash-cut` of SplashOCR,
+  `src/lift.rs`); only looking it up sends it anywhere, to Google Lens.
   Text in a picture is selected as any other, by dragging over it. With the
   right button: copy it, search for it, or translate it, which puts the
   translation in its place in the picture. [SplashOCR](https://github.com/MVDW-SplashOS/SplashOCR)
@@ -90,7 +94,9 @@ as it is.
 | R | turn |
 | F5 | slideshow |
 | Delete | to the Trash |
-| Ctrl+C | copy: the text that is selected, or the picture |
+| hold | what is there comes off the picture |
+| Ctrl+C | copy: the text that is selected, what came off, or the picture |
+| Ctrl+S | save what came off |
 | Ctrl+A | all the text in the picture |
 
 | File | What |
@@ -105,6 +111,7 @@ as it is.
 | `src/text.rs` | the text in a picture: reading, searching, translating |
 | `src/still.rs` | the text in a paused video |
 | `src/lens.rs` | translations over that text, and its menu |
+| `src/lift.rs` | an object of a picture by itself: cut out, copied, saved, looked up |
 | `src/library.rs` | the files in your folders, and their thumbnails |
 | `src/account.rs` | the YouTube account: recommendations, subscriptions, playlists |
 | `src/youtube.rs` | what YouTube answers: searching, channels, playlists |
@@ -145,7 +152,7 @@ splash_media:
 
 ```sh
 cargo test --lib
-for t in gui online save hands eyes app wrong; do
+for t in gui online save hands eyes lift app wrong; do
   env -u WAYLAND_DISPLAY -u DISPLAY GDK_BACKEND=x11 GTK_A11Y=none GSETTINGS_BACKEND=memory \
     dbus-run-session --config-file=tests/bus.conf -- xvfb-run -a cargo test --test $t
 done
@@ -161,6 +168,7 @@ so would the file manager without `tests/bus.conf`.
 | `save` | Ctrl+S, with a Downloads that is made up |
 | `hands` | keys, pointer, menus, dialogs and the player, full screen (with `kwin_x11`, when it is there) |
 | `eyes` | the picture viewer |
+| `lift` | an object that comes off a picture |
 | `app` | the program itself, over D-Bus |
 | `wrong` | no connection, refusals, damaged files |
 
