@@ -3,7 +3,7 @@
 use crate::image::{self, Picture, Turn};
 use crate::access::Access;
 use crate::lens::{self, Laid};
-use crate::lift::{self, Lifted, Table};
+use crate::lift::{self, Lifted, Table, What};
 use crate::text::{self, Spot, Text};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -60,6 +60,8 @@ mod imp {
         pub busy: Cell<bool>,
         /// the object that came off the picture (lift.rs)
         pub lifted: RefCell<Option<Lifted>>,
+        /// a line drawn around one, in the pixels of the picture as it is held
+        pub ring: RefCell<Vec<(f64, f64)>>,
         /// counts what `text` was
         pub shown_text: Cell<u32>,
     }
@@ -118,6 +120,7 @@ mod imp {
             if let Some(l) = &*self.lifted.borrow() {
                 l.paint(s, if turn.quarters % 2 == 1 { (h, w) } else { (w, h) }, scale as f32);
             }
+            me.draw_ring(s, scale);
         }
 
         fn size_allocate(&self, w: i32, h: i32, b: i32) {
@@ -164,6 +167,7 @@ impl Canvas {
         i.turn.set(p.as_ref().map_or(Turn::default(), |p| p.turn));
         i.picture.replace(p);
         i.lifted.replace(None);
+        i.ring.take();
         self.show_text(None);
         self.next_frame();
         self.queue_draw();
@@ -252,7 +256,50 @@ impl Canvas {
     }
 
     pub fn over_lifted(&self, x: f64, y: f64) -> bool {
-        self.imp().lifted.borrow().as_ref().is_some_and(|l| l.over(self.in_held(x, y)))
+        self.imp().lifted.borrow().as_ref().is_some_and(|l| l.over(self.in_held(x, y), MOVED / self.scale()))
+    }
+
+    pub fn ring(&self) -> Vec<(f64, f64)> {
+        self.imp().ring.borrow().clone()
+    }
+
+    fn rings(&self) -> bool {
+        !self.imp().ring.borrow().is_empty()
+    }
+
+    fn clear_ring(&self) {
+        if !self.imp().ring.take().is_empty() {
+            self.queue_draw();
+        }
+    }
+
+    /// The line goes on to this place of the widget.
+    fn ring_to(&self, x: f64, y: f64) {
+        let (p, near) = (self.in_held(x, y), 2.0 / self.scale());
+        let mut ring = self.imp().ring.borrow_mut();
+        if ring.last().is_none_or(|l| (l.0 - p.0).hypot(l.1 - p.1) >= near) {
+            ring.push(p);
+            drop(ring);
+            self.queue_draw();
+        }
+    }
+
+    /// White, and dark beside it: to be seen on every picture. From the middle.
+    fn draw_ring(&self, s: &gtk::Snapshot, scale: f64) {
+        let ring = self.imp().ring.borrow();
+        let Some(first) = ring.first() else { return };
+        let (w, h) = self.size();
+        let at = |p: &(f64, f64)| (((p.0 - w / 2.0) * scale) as f32, ((p.1 - h / 2.0) * scale) as f32);
+        let b = gsk::PathBuilder::new();
+        b.move_to(at(first).0, at(first).1);
+        ring.iter().skip(1).map(at).for_each(|(x, y)| b.line_to(x, y));
+        let path = b.to_path();
+        for (wide, color) in [(6.0, gdk::RGBA::BLACK.with_alpha(0.35)), (3.0, gdk::RGBA::WHITE)] {
+            let stroke = gsk::Stroke::new(wide);
+            stroke.set_line_cap(gsk::LineCap::Round);
+            stroke.set_line_join(gsk::LineJoin::Round);
+            s.append_stroke(&path, &stroke, &color);
+        }
     }
 
     /// The same in the picture itself.
@@ -423,6 +470,12 @@ struct Hold {
     asked: Cell<u32>,
     /// the pointer is down since it held on to something
     down: Cell<bool>,
+    /// and has not been up since
+    fresh: Cell<bool>,
+    /// where it went down
+    from: Cell<(f64, f64)>,
+    /// and how it went on, with what came off
+    way: RefCell<Vec<(f64, f64)>>,
     /// what is lifted, as a file for a drag
     file: RefCell<Option<PathBuf>>,
 }
@@ -825,7 +878,7 @@ impl Viewer {
 
     /// Escape: first what is selected, or came off the picture, goes.
     pub fn leave_text(&self) -> bool {
-        if self.canvas.lifted().is_some() {
+        if self.canvas.lifted().is_some() || self.canvas.rings() {
             self.put_back();
             return true;
         }
@@ -853,6 +906,7 @@ impl Viewer {
         self.hold.asked.set(self.hold.asked.get().wrapping_add(1));
         self.hold.file.replace(None);
         self.canvas.lift(None);
+        self.canvas.clear_ring();
         self.show_lift_bar();
     }
 
@@ -886,18 +940,25 @@ impl Viewer {
         Some((texture, table))
     }
 
+    /// The picture is looked at, so that cutting takes no time. False: it is
+    /// none to cut.
+    fn look_at_it(self: &Rc<Self>) -> bool {
+        let Some((texture, table)) = self.table() else { return false };
+        gio::spawn_blocking(move || {
+            if let Err(e) = table.prepare(&texture) {
+                eprintln!("cut-out: {e}");
+            }
+        });
+        true
+    }
+
     /// The pointer went down.
     fn perhaps_hold(self: &Rc<Self>) {
         let me = Rc::downgrade(self);
         let t = glib::timeout_add_local_once(PERHAPS, move || {
-            let Some(v) = me.upgrade() else { return };
-            v.hold.perhaps.replace(None);
-            if let Some((texture, table)) = v.table() {
-                gio::spawn_blocking(move || {
-                    if let Err(e) = table.prepare(&texture) {
-                        eprintln!("cut-out: {e}");
-                    }
-                });
+            if let Some(v) = me.upgrade() {
+                v.hold.perhaps.replace(None);
+                v.look_at_it();
             }
         });
         if let Some(t) = self.hold.perhaps.replace(Some(t)) {
@@ -919,14 +980,46 @@ impl Viewer {
         if !(0.0..w).contains(&at.0) || !(0.0..h).contains(&at.1) {
             return;
         }
-        let Some((texture, table)) = self.table() else { return };
+        if self.lift_out(What::At(at)) {
+            self.hold.down.set(true);
+            self.hold.fresh.set(true);
+        }
+    }
+
+    /// The pointer is on its way around something. False: this picture is none
+    /// to cut.
+    fn begin_ring(self: &Rc<Self>, from: (f64, f64)) -> bool {
+        if !self.look_at_it() {
+            return false;
+        }
+        self.put_back();
+        self.canvas.ring_to(from.0, from.1);
+        true
+    }
+
+    /// The pointer is up: what the line goes around comes off. The line stays
+    /// until it does.
+    fn end_ring(self: &Rc<Self>) {
+        let line = self.canvas.ring();
+        if !lift::goes_around(&line, self.canvas.scale()) {
+            return self.canvas.clear_ring();
+        }
+        // (that was no drag over text, should some be found there)
+        self.canvas.imp().went.set(None);
+        if self.lift_out(What::Around(line.clone())) {
+            self.canvas.imp().ring.replace(line.iter().chain(line.first()).copied().collect());
+            self.canvas.queue_draw();
+        }
+    }
+
+    fn lift_out(self: &Rc<Self>, what: What) -> bool {
+        let Some((texture, table)) = self.table() else { return false };
         self.slides.set_active(false);
         self.put_back();
-        self.hold.down.set(true);
         let asked = self.hold.asked.get();
         let (send, pieces) = async_channel::unbounded();
         gio::spawn_blocking(move || {
-            let r = table.cut(&texture, at, |p| {
+            let r = table.cut(&texture, &what, |p| {
                 let _ = send.send_blocking(p);
             });
             if let Err(e) = r {
@@ -940,8 +1033,12 @@ impl Viewer {
                 v.select(None);
                 let l = Lifted::new(p, v.canvas.lifted().as_ref());
                 v.canvas.lift(Some(l));
+                v.canvas.clear_ring();
                 v.show_lift_bar();
                 v.poke();
+            }
+            if let Some(v) = me.upgrade().filter(|v| v.hold.asked.get() == asked) {
+                v.canvas.clear_ring();
             }
             // as sharp as it gets
             let Some((v, l)) = me.upgrade().filter(|v| v.hold.asked.get() == asked).and_then(|v| v.canvas.lifted().map(|l| (v, l))) else { return };
@@ -952,6 +1049,7 @@ impl Viewer {
                 v.hold.file.replace(file);
             }
         });
+        true
     }
 
     /// What is lifted goes along with the pointer, to another window.
@@ -1056,7 +1154,7 @@ impl Viewer {
         let me = Rc::downgrade(self);
         long.connect_pressed(move |_, x, y| {
             // (on what is lifted already: it is dragged)
-            if let Some(v) = me.upgrade().filter(|v| !v.canvas.over_lifted(x, y)) {
+            if let Some(v) = me.upgrade().filter(|v| !v.canvas.over_lifted(x, y) && !v.canvas.rings()) {
                 v.hold(x, y);
             }
         });
@@ -1260,7 +1358,13 @@ impl Viewer {
         let pinch = gtk::GestureZoom::new();
         let last = Rc::new(Cell::new(1.0));
         let l = last.clone();
-        pinch.connect_begin(move |_, _| l.set(1.0));
+        let me = Rc::downgrade(self);
+        pinch.connect_begin(move |_, _| {
+            l.set(1.0);
+            if let Some(v) = me.upgrade() {
+                v.canvas.clear_ring();
+            }
+        });
         let me = Rc::downgrade(self);
         pinch.connect_scale_changed(move |g, s| {
             if let (Some(v), Some((x, y))) = (me.upgrade(), g.bounding_box_center()) {
@@ -1274,6 +1378,9 @@ impl Viewer {
         drag.connect_drag_begin(move |_, x, y| {
             if let Some(v) = me.upgrade() {
                 v.hold.down.set(false);
+                v.hold.fresh.set(false);
+                v.hold.from.set((x, y));
+                v.hold.way.replace(vec![(x, y)]);
                 if v.canvas.over_lifted(x, y) {
                     v.hold.down.set(true);
                     return;
@@ -1287,20 +1394,55 @@ impl Viewer {
         let me = Rc::downgrade(self);
         drag.connect_drag_update(move |g, dx, dy| {
             if let Some(v) = me.upgrade() {
-                let (x, y) = g.start_point().unwrap_or_default();
-                if v.hold.down.get() {
-                    if dx.hypot(dy) < MOVED {
+                let (x, y) = v.hold.from.get();
+                let (to, moved) = ((x + dx, y + dy), dx.hypot(dy) >= MOVED);
+                let held = v.hold.down.get();
+                if held {
+                    if !moved && v.hold.way.borrow().len() < 2 {
                         return;
                     }
-                    v.hold.down.set(false);
-                    if v.canvas.lifted().is_some() {
-                        return v.carry(g, (dx, dy));
+                    if let Some(l) = v.canvas.lifted() {
+                        v.hold.way.borrow_mut().push(to);
+                        // away with it, to another window, or around something?
+                        // (nobody takes the floor along)
+                        let out = !v.canvas.contains(to.0, to.1);
+                        let around = if !v.hold.fresh.get() || out { Some(false) } else if l.wide(v.canvas.size()) { Some(true) } else { lift::bends(&v.hold.way.borrow()) };
+                        match around {
+                            None => return,
+                            Some(false) => {
+                                v.hold.down.set(false);
+                                return v.carry(g, (dx, dy));
+                            }
+                            Some(true) => {}
+                        }
                     }
-                    // gone on before it came off
-                    v.put_back();
+                    // (or gone on before it came off)
+                    v.hold.down.set(false);
                 }
-                v.canvas.drag_to((x, y), (x + dx, y + dy));
+                // text is selected. Beside it, a picture that does not move, or
+                // that was held first, gets a line around something
+                let text = v.canvas.imp().from.get().1.is_some();
+                let finger = g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
+                if text {
+                    if held {
+                        v.put_back();
+                    }
+                    v.canvas.clear_ring();
+                } else if v.canvas.rings() || (held || (moved && v.canvas.fits() && !finger)) && v.begin_ring((x, y)) {
+                    v.hold.way.take().iter().for_each(|p| v.canvas.ring_to(p.0, p.1));
+                    v.canvas.ring_to(to.0, to.1);
+                    if !v.canvas.fits() {
+                        return;
+                    }
+                }
+                v.canvas.drag_to((x, y), to);
                 v.show_bar();
+            }
+        });
+        let me = Rc::downgrade(self);
+        drag.connect_cancel(move |_, _| {
+            if let Some(v) = me.upgrade() {
+                v.canvas.clear_ring();
             }
         });
         let me = Rc::downgrade(self);
@@ -1309,6 +1451,9 @@ impl Viewer {
             let touch = g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
             if let Some(v) = me.upgrade() {
                 v.hold.down.set(false);
+                if v.canvas.rings() {
+                    return v.end_ring();
+                }
             }
             if let Some(v) = me.upgrade().filter(|v| touch && v.canvas.lifted().is_none() && v.canvas.imp().from.get().1.is_none() && v.canvas.fits() && dx.abs() > 80.0 && dx.abs() > dy.abs() * 2.0) {
                 v.step(if dx < 0.0 { 1 } else { -1 });

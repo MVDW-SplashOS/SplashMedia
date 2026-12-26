@@ -1,12 +1,12 @@
-//! An object of a picture by itself: hold the pointer on it and it comes off
-//! the picture, to be copied, saved, dragged away or looked up. splash-cut
+//! An object of a picture by itself: hold the pointer on it, or draw a line
+//! around it, and it comes off the picture, to be copied, saved, dragged away or looked up. splash-cut
 //! finds it, on this computer; only looking it up sends it anywhere.
 
 use crate::image::Turn;
 use crate::text;
 use gtk::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
-use splash_ocr_client::{can_cut, picture, Cutter};
+use splash_ocr_client::{can_cut, picture, Cut, Cutter};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,16 @@ use std::time::Duration;
 
 /// How long it takes to come off, in microseconds.
 const RISE: f32 = 220_000.0;
+/// A line goes around something when its ends are not further from each other
+/// than this part of it, and when it is no line there and back.
+const OPEN: f64 = 0.35;
+const FLAT: f64 = 0.1;
+/// So far a way goes before it tells whether it bends, and so much it does then
+/// (15 degrees: a ring that is 600 wide, but not an arm that is not exact).
+const TELLS: f64 = 160.0;
+const BEND: f64 = 0.26;
+/// Smaller than this on the screen is nothing that was drawn.
+const SMALL: f64 = 12.0;
 /// What is looked up is not larger than this, along the longest side.
 const ASKED: usize = 1000;
 /// What was made to be dragged or looked up stays this long.
@@ -22,6 +32,43 @@ const KEPT: Duration = Duration::from_secs(600);
 
 pub fn available() -> bool {
     can_cut()
+}
+
+/// Which object is meant, in the pixels of the picture as it is held.
+pub enum What {
+    At((f64, f64)),
+    /// what this line was drawn around
+    Around(Vec<(f64, f64)>),
+}
+
+/// Whether this line, with `scale` pixels of the screen for each, goes around
+/// something.
+pub fn goes_around(line: &[(f64, f64)], scale: f64) -> bool {
+    let (Some(a), Some(z)) = (line.first(), line.last()) else { return false };
+    let far = |a: &(f64, f64), b: &(f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let long: f64 = line.windows(2).map(|p| far(&p[0], &p[1])).sum();
+    let span = |f: fn(&(f64, f64)) -> f64| line.iter().map(f).fold(f64::MIN, f64::max) - line.iter().map(f).fold(f64::MAX, f64::min);
+    let (w, h) = (span(|p| p.0), span(|p| p.1));
+    let next = line.iter().skip(1).chain([a]);
+    let inside = line.iter().zip(next).map(|(p, q)| p.0 * q.1 - q.0 * p.1).sum::<f64>().abs() / 2.0;
+    w.min(h) * scale >= SMALL && far(a, z) <= long * OPEN && inside >= w * h * FLAT
+}
+
+/// The way of a pointer that holds something, on the screen: around it (true),
+/// or away with it (false)? None: not far enough to tell.
+pub fn bends(way: &[(f64, f64)]) -> Option<bool> {
+    let far = |a: &(f64, f64), b: &(f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let mut long = 0.0;
+    let mut half = None;
+    for p in way.windows(2) {
+        long += far(&p[0], &p[1]);
+        if long >= TELLS / 2.0 && half.is_none() {
+            half = Some(p[1]);
+        }
+    }
+    let (a, z, m) = (way.first()?, way.last().filter(|_| long >= TELLS)?, half?);
+    let (u, v) = ((m.0 - a.0, m.1 - a.1), (z.0 - m.0, z.1 - m.1));
+    Some((u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1).abs() >= BEND)
 }
 
 /// An object, in the pixels of the picture as it is held.
@@ -68,16 +115,21 @@ impl Table {
         Ok(())
     }
 
-    /// `each` gets the object at this place, and once more when it is sharper.
-    pub fn cut(&self, t: &gdk::Texture, (x, y): (f64, f64), each: impl Fn(Piece)) -> Result<bool, String> {
+    /// `each` gets the object, and once more when it is sharper.
+    pub fn cut(&self, t: &gdk::Texture, what: &What, each: impl Fn(Piece)) -> Result<bool, String> {
         self.prepare(t)?;
         let mut l = self.laid.lock().unwrap_or_else(|l| l.into_inner());
         let Laid { size, pixels, cutter } = &mut *l;
-        let r = cutter.as_mut().ok_or("no splash-cut")?.object(x, y, |c| {
+        let each = |c: Cut| {
             if c.w > 0 && c.h > 0 && c.x + c.w <= size.0 && c.y + c.h <= size.1 {
                 each(Piece { x: c.x, y: c.y, w: c.w, h: c.h, pixels: c.out_of(pixels, size.0) });
             }
-        });
+        };
+        let cut = cutter.as_mut().ok_or("no splash-cut")?;
+        let r = match what {
+            What::At((x, y)) => cut.object(*x, *y, each),
+            What::Around(line) => cut.around(line, each),
+        };
         // (the next time with a new one)
         if r.is_err() {
             *cutter = None;
@@ -92,6 +144,7 @@ pub struct Lifted {
     pub texture: gdk::Texture,
     /// left, top, width and height in the picture as it is held
     pub at: (f64, f64, f64, f64),
+    pixels: glib::Bytes,
     since: i64,
 }
 
@@ -102,7 +155,7 @@ impl Lifted {
         let now = if still { i64::MIN / 2 } else { glib::monotonic_time() };
         let bytes = glib::Bytes::from_owned(p.pixels);
         let texture = gdk::MemoryTexture::new(p.w as i32, p.h as i32, gdk::MemoryFormat::R8g8b8a8, &bytes, p.w * 4).upcast();
-        Lifted { texture, at: (p.x as f64, p.y as f64, p.w as f64, p.h as f64), since: before.map_or(now, |b| b.since) }
+        Lifted { texture, at: (p.x as f64, p.y as f64, p.w as f64, p.h as f64), pixels: bytes, since: before.map_or(now, |b| b.since) }
     }
 
     /// 0 to 1, and slower at the end.
@@ -115,9 +168,19 @@ impl Lifted {
         self.risen() < 1.0
     }
 
-    pub fn over(&self, (x, y): (f64, f64)) -> bool {
+    /// On the object itself, or not further beside it than `near`.
+    pub fn over(&self, (x, y): (f64, f64), near: f64) -> bool {
         let (l, t, w, h) = self.at;
-        (l..l + w).contains(&x) && (t..t + h).contains(&y)
+        let on = |x: f64, y: f64| (0.0..w).contains(&x) && (0.0..h).contains(&y) && self.pixels[(y as usize * w as usize + x as usize) * 4 + 3] > 0;
+        [(0.0, 0.0), (near, 0.0), (-near, 0.0), (0.0, near), (0.0, -near)].iter().any(|(i, j)| on(x - l + i, y - t + j))
+    }
+
+    /// A floor, a table: it reaches three sides of the picture, which has this
+    /// size.
+    pub fn wide(&self, (w, h): (f64, f64)) -> bool {
+        let (l, t, pw, ph) = self.at;
+        let near = w.max(h) * 0.01;
+        [l < near, t < near, l + pw > w - near, t + ph > h - near].into_iter().filter(|s| *s).count() > 2
     }
 
     /// Over the picture, whose middle is at 0, 0 and which has this size.
@@ -238,6 +301,27 @@ mod tests {
         let (w, h, p) = plain(3001, 500, &[80; 3001 * 500 * 4]);
         assert_eq!((w, h, p.len()), (1000, 166, 1000 * 166 * 4));
         assert_eq!(plain(1, 4000, &[255; 16000]).0, 1);
+    }
+
+    #[test]
+    fn around_something() {
+        let round = |part: f64, h: f64| (0..=60).map(|i| (i as f64 / 60.0 * part * std::f64::consts::TAU).sin_cos()).map(|(s, c)| (300.0 + 100.0 * c, 300.0 + h * s)).collect::<Vec<_>>();
+        for (part, h, yes) in [(1.0, 80.0, true), (0.8, 80.0, true), (1.4, 80.0, true), (0.5, 80.0, false), (0.25, 80.0, false), (1.0, 3.0, false)] {
+            assert_eq!(goes_around(&round(part, h), 1.0), yes, "{part} {h}");
+        }
+        // from the middle of it outwards, and then around
+        assert!(goes_around(&[vec![(300.0, 300.0)], round(1.0, 90.0)].concat(), 1.0));
+        // there and back; far too small; nothing
+        assert!(!goes_around(&[(0.0, 0.0), (200.0, 200.0), (4.0, 0.0)], 1.0));
+        assert!(!goes_around(&round(1.0, 80.0), 0.05) && !goes_around(&[], 1.0) && !goes_around(&[(1.0, 1.0)], 1.0));
+    }
+
+    #[test]
+    fn around_it_or_away() {
+        let arc = |r: f64, long: f64| (0..=20).map(|i| i as f64 / 20.0 * long / r).map(|t| (r * t.sin(), r * (1.0 - t.cos()))).collect::<Vec<_>>();
+        assert_eq!([bends(&arc(100.0, 165.0)), bends(&arc(280.0, 165.0)), bends(&arc(1000.0, 165.0)), bends(&arc(100.0, 150.0)), bends(&[])], [Some(true), Some(true), Some(false), None, None]);
+        // in one go
+        assert_eq!(bends(&[(0.0, 0.0), (900.0, 50.0)]), Some(false));
     }
 
     #[test]

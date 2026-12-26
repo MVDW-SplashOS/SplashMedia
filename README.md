@@ -22,9 +22,12 @@ so it plays what mpv plays; the window follows GNOME's design.
   private.
 - **Pictures**: zoom, turn, slideshow, and the other pictures of the folder.
   Hold the pointer (or a finger) on something in a picture and it comes off
-  it: copy it, save it without its background, drag it into another window, or
-  look it up online. It is found on this computer (`splash-cut` of SplashOCR,
-  `src/lift.rs`); only looking it up sends it anywhere, to Google Lens.
+  it. Or draw around it with the button down, for a part of something, for
+  more things together, or when holding takes the wrong one; from close by, or
+  with a finger, hold for a moment before drawing. Then copy it, save it
+  without its background, drag it into another window, or look it up online.
+  It is found on this computer (`splash-cut` of SplashOCR, `src/lift.rs`); only
+  looking it up sends it anywhere, to Google Lens.
   Text in a picture is selected as any other, by dragging over it. With the
   right button: copy it, search for it, or translate it, which puts the
   translation in its place in the picture. [SplashOCR](https://github.com/MVDW-SplashOS/SplashOCR)
@@ -95,6 +98,7 @@ as it is.
 | F5 | slideshow |
 | Delete | to the Trash |
 | hold | what is there comes off the picture |
+| draw around something | that comes off the picture |
 | Ctrl+C | copy: the text that is selected, what came off, or the picture |
 | Ctrl+S | save what came off |
 | Ctrl+A | all the text in the picture |

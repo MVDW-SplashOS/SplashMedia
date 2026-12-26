@@ -1,5 +1,6 @@
 //! An object of a picture that comes off it: held, copied, saved, looked up.
-//! LIFT_PICTURE="FILE X Y" takes that picture and the real splash-cut.
+//! LIFT_PICTURE="FILE X Y" takes that picture and the real splash-cut;
+//! "FILE X Y A B" draws a line around that place, so wide and so high.
 
 mod common;
 use common::*;
@@ -29,6 +30,7 @@ fn main() {
         std::env::set_var("SPLASH_CUT", script("cut", format!(r#"head -c {picture} > {home}/picture.pam; head -4 {home}/picture.pam >> {home}/looked
 thing() {{ echo "object 200 100 400 300 $1"; head -c 120000 /dev/zero | tr '\000' "\\$2"; }}
 while read -r x y; do echo "$x $y" >> {home}/asked
+case "$x $y" in around*' 1300.0,'*) sleep 0.4; echo nothing; continue;; around*) sleep 0.4; thing last 377; continue;; esac
 case $x in ?.*|??.*) echo nothing;; *) thing more 200; sleep 0.8; thing last 377;; esac; done"#)));
     }
     let surf = script("surf", format!("printf '%s' \"$1\" > {home}/surf.part; mv {home}/surf.part {home}/surf-asked"));
@@ -49,7 +51,27 @@ case $x in ?.*|??.*) echo nothing;; *) thing more 200; sleep 0.8; thing last 377
         w.view(vec![words[0].into()], 0);
         until("the picture", || v.canvas.size().0 > 0.0);
         settle(300);
-        let at = v.canvas.on_screen([words[1].parse().unwrap(), words[2].parse().unwrap()]);
+        let n = |i: usize| words[i].parse::<f64>().unwrap();
+        if words.len() > 4 {
+            let drag = |signal: &str, x: f64, y: f64| touch::<gtk::GestureDrag>(&v.canvas, signal, &[&x, &y]);
+            let at = |i: i32| (i as f64 / 60.0 * std::f64::consts::TAU).sin_cos();
+            let at = |i: i32| v.canvas.on_screen([n(1) + n(3) * at(i).1, n(2) + n(4) * at(i).0]);
+            let from = at(0);
+            drag("drag-begin", from.0, from.1);
+            for i in 1..=57 {
+                drag("drag-update", at(i).0 - from.0, at(i).1 - from.1);
+                settle(15);
+            }
+            shot(&w.window, "ring");
+            let begin = Instant::now();
+            drag("drag-end", at(57).0 - from.0, at(57).1 - from.1);
+            until("what is in it", up);
+            println!("off after {:?}", begin.elapsed());
+            settle(2500);
+            shot(&w.window, "ringed");
+            return s.end();
+        }
+        let at = v.canvas.on_screen([n(1), n(2)]);
         let begin = Instant::now();
         v.hold(at.0, at.1);
         until("the object", up);
@@ -134,11 +156,12 @@ case $x in ?.*|??.*) echo nothing;; *) thing more 200; sleep 0.8; thing last 377
     hold(there(-50.0, 100.0));
     settle(100);
     assert_eq!(lines("asked"), 3);
-    // moved on before it came: no object, the picture moves
+    // moved on before it came: no object
     hold(thing);
     drag("drag-update", (40.0, 0.0));
     settle(1300);
     assert!(!up());
+    drag("drag-end", (40.0, 0.0));
     // a press beside it puts it back, one on it does not
     hold(thing);
     until("it is there", up);
@@ -149,6 +172,81 @@ case $x in ?.*|??.*) echo nothing;; *) thing more 200; sleep 0.8; thing last 377
     drag("drag-begin", beside);
     drag("drag-end", (0.0, 0.0));
     assert!(!up());
+
+    // a line around it, right away: it is looked at while it is drawn
+    let line = || v.canvas.ring().len();
+    let around = |from: (f64, f64), all: &[(f64, f64)]| {
+        for p in all {
+            drag("drag-update", (p.0 - from.0, p.1 - from.1));
+        }
+        *all.last().unwrap()
+    };
+    let round = |x: f64, y: f64, r: f64, part: f64| (0..=40).map(|i| (i as f64 / 40.0 * part * std::f64::consts::TAU).sin_cos()).map(|(s, c)| there(x + r * c, y + r * s)).collect::<Vec<_>>();
+    let draw = |all: &[(f64, f64)]| {
+        drag("drag-begin", all[0]);
+        let end = around(all[0], &all[1..]);
+        assert!(line() > 20, "a line is there");
+        drag("drag-end", (end.0 - all[0].0, end.1 - all[0].1));
+    };
+    let asked = lines("asked");
+    draw(&round(500.0, 400.0, 300.0, 0.95));
+    assert!(line() > 20 && !up(), "it stays until it comes off");
+    shot(&w.window, "ring");
+    until("what is in it comes off", up);
+    assert_eq!((line(), lines("asked")), (0, asked + 1));
+    let last = || std::fs::read_to_string(s.home.join("asked")).unwrap().lines().last().unwrap().to_string();
+    assert!(last().starts_with("around 800.0,400.0 "), "{}", last());
+    // most of a line is none, nor is one that was taken away
+    v.put_back();
+    draw(&round(500.0, 400.0, 300.0, 0.5));
+    assert!(line() == 0 && lines("asked") == asked + 1);
+    let all = round(500.0, 400.0, 300.0, 1.0);
+    drag("drag-begin", all[0]);
+    around(all[0], &all[1..]);
+    touch::<gtk::GestureDrag>(&v.canvas, "cancel", &[&nothing]);
+    drag("drag-end", (0.0, 0.0));
+    assert!(line() == 0 && lines("asked") == asked + 1);
+    // where there is nothing, the line goes
+    draw(&round(1200.0, 600.0, 100.0, 1.0));
+    until("the line goes", || line() == 0);
+    assert!(!up() && lines("asked") == asked + 2);
+    // Escape while it is being cut
+    draw(&round(500.0, 400.0, 300.0, 1.0));
+    assert!(press(&v.page, gdk::Key::Escape, NONE));
+    assert!(line() == 0 && w.pages.visible_child_name().unwrap() == "viewer");
+    settle(900);
+    assert!(!up());
+    // held until it came off, and then around: the bend tells
+    let all = round(500.0, 400.0, 300.0, 1.0);
+    drag("drag-begin", all[0]);
+    hold(all[0]);
+    until("something else", up);
+    settle(1000);
+    drag("drag-update", (all[1].0 - all[0].0, all[1].1 - all[0].1));
+    assert!(up() && line() == 0, "not known yet");
+    around(all[0], &all[2..]);
+    assert!(!up() && line() > 30);
+    drag("drag-end", (0.0, 0.0));
+    until("what is in it", up);
+    assert!(last().starts_with("around 800.0,400.0 "));
+    v.put_back();
+    // from close by a drag moves the picture; held first, it draws
+    v.zoom(3.0, (0.0, 0.0));
+    let (was, middle) = (there(500.0, 400.0), (v.canvas.width() as f64 / 2.0, v.canvas.height() as f64 / 2.0));
+    drag("drag-begin", middle);
+    drag("drag-update", (30.0, 20.0));
+    drag("drag-end", (30.0, 20.0));
+    assert!(line() == 0 && (there(500.0, 400.0).0 - was.0 - 30.0).abs() < 0.1);
+    let was = there(500.0, 400.0);
+    drag("drag-begin", middle);
+    hold(middle);
+    drag("drag-update", (30.0, 20.0));
+    assert!(line() == 2 && there(500.0, 400.0) == was);
+    drag("drag-end", (30.0, 20.0));
+    assert_eq!(line(), 0);
+    settle(1300);
+    assert!(!up());
+    v.canvas.fit();
 
     // saved
     hold(thing);
