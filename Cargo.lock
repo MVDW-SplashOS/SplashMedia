@@ -980,7 +980,7 @@ dependencies = [
 [[package]]
 name = "splash-ocr-client"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashOCR#16b0b9f1df577e482e8a4dcce9e1b3a89b987716"
+source = "git+https://github.com/MVDW-SplashOS/SplashOCR#3d8649efd5ac636ac5c7f9b71fcef6cba330ef4b"
 dependencies = [
  "libc",
  "serde_json",
