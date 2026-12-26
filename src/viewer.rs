@@ -1211,7 +1211,7 @@ impl Viewer {
         list.set_margin_end(12);
         let all = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).valign(gtk::Align::Start).margin_bottom(18).build();
         all.append(&list);
-        let tags = crate::tags::group(&path);
+        let tags = splash_tags::group(&path, true);
         tags.set_margin_start(12);
         tags.set_margin_end(12);
         all.append(&tags);

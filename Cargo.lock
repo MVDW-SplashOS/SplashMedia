@@ -972,7 +972,7 @@ dependencies = [
  "libc",
  "serde_json",
  "splash-ocr-client",
- "splash-search-client",
+ "splash-tags",
  "splash-translate",
  "splash-ui",
  "whatlang",
@@ -990,16 +990,27 @@ dependencies = [
 [[package]]
 name = "splash-search-client"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashSearch#ae34c323fdd2e561c87082dc7cd5b5669b71b388"
+source = "git+https://github.com/MVDW-SplashOS/SplashSearch#24708ad683dd75b9c4ce8b19279dc79f75423eff"
 dependencies = [
  "libc",
  "serde_json",
 ]
 
 [[package]]
+name = "splash-tags"
+version = "0.1.0"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#543817798e4581bcc74f8d22e1ad727696323146"
+dependencies = [
+ "glib",
+ "gtk4",
+ "libadwaita",
+ "splash-search-client",
+]
+
+[[package]]
 name = "splash-translate"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#d24465be5e62642aaf0180b90fdeb0ceeadca98e"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#543817798e4581bcc74f8d22e1ad727696323146"
 dependencies = [
  "matrixmultiply",
  "rayon",
@@ -1015,7 +1026,7 @@ dependencies = [
 [[package]]
 name = "splash-ui"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#d24465be5e62642aaf0180b90fdeb0ceeadca98e"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#543817798e4581bcc74f8d22e1ad727696323146"
 dependencies = [
  "glib",
  "gtk4",

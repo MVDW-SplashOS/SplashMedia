@@ -69,8 +69,8 @@ libc = "0.2"
 async-channel = "2"
 splash-ocr-client = { git = "https://github.com/MVDW-SplashOS/SplashOCR" }
 splash-ui = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
+splash-tags = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
 splash-translate = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
-splash-search-client = { git = "https://github.com/MVDW-SplashOS/SplashSearch" }
 whatlang = "0.16"
 
 [profile.release]

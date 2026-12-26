@@ -263,10 +263,10 @@ fn main() {
     let scroll = every::<gtk::ScrolledWindow>(&dialog().unwrap()).remove(0).vadjustment();
     scroll.set_value(scroll.upper());
     shot(&w.window, "details-tags");
-    assert_eq!(splash_search_client::own_tags(&three), ["Oma's garden", "holiday", "2026"]);
+    assert_eq!(splash_tags::search::own_tags(&three), ["Oma's garden", "holiday", "2026"]);
     let away = every::<gtk::Button>(&dialog().unwrap()).into_iter().find(|b| b.tooltip_text().as_deref() == Some("Remove")).unwrap();
     away.emit_clicked();
-    assert_eq!((tags(), splash_search_client::own_tags(&three).len()), (2, 2));
+    assert_eq!((tags(), splash_tags::search::own_tags(&three).len()), (2, 2));
     assert_eq!(std::fs::read(&three).unwrap(), was);
     dialog().unwrap().force_close();
     gone();

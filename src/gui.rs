@@ -51,7 +51,7 @@ thread_local! {
 }
 
 pub fn startup(app: &adw::Application) {
-    ui::style(include_str!("style.css"));
+    ui::style(&[splash_tags::STYLE, include_str!("style.css")].concat());
     ui::about!(app, APP_ID, "Media");
 }
 
