@@ -239,7 +239,7 @@ fn main() {
     settle(200);
     shot(&w.window, "details");
     // the words it is found by: those that are seen in it, and one's own
-    until("what is seen", || dialog().is_some_and(|d| says(d.upcast_ref(), "Seen in the picture") && says(d.upcast_ref(), "park bench")));
+    until("what is seen", || dialog().is_some_and(|d| says(d.upcast_ref(), "What can be seen in it") && says(d.upcast_ref(), "park bench")));
     assert!(std::fs::read_to_string(s.home.join("tags-asked")).unwrap().ends_with("a 3.gif"));
     let tags = || every::<gtk::Box>(&dialog().unwrap()).into_iter().filter(|b| b.has_css_class("own")).count();
     let seen = || every::<gtk::Label>(&dialog().unwrap()).into_iter().filter(|b| b.has_css_class("tag")).count();
