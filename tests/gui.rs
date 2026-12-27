@@ -116,6 +116,7 @@ fn main() {
     p.actions.activate_action("chapter", Some(&"1".to_variant()));
     until("the chapter", || p.position.get() >= 30.0 && state("chapter") == "1");
     p.poke();
+    until("its name", || p.chapter.label() == "Middle");
     until("above the controls", || p.mpv.number("sub-pos") < 95.0);
     shot(&w.window, "player");
 

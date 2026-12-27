@@ -39,7 +39,11 @@ so it plays what mpv plays; the window follows GNOME's design.
   WebP, AVIF, HEIC.
 - **Player**: controls that go away by themselves, what comes next beside the
   picture, the cover for music, subtitles (also from a file you drop on it), audio tracks,
-  chapters (in the seek bar too), speed, repeat, shuffle, pictures of the film.
+  chapters (the name of the one that plays above the seek bar, and of the one
+  below the pointer), speed, repeat, shuffle, pictures of the film.
+- **SponsorBlock**: what other viewers marked as a sponsor in a YouTube video is
+  skipped, with a way back, and coloured in the seek bar. Intros, reminders to
+  subscribe and other things can be too, in Settings.
 - **Saving**: Ctrl+S gives the online video that plays to SplashOS Downloads,
   whose rules say where it goes and in what quality.
 - Goes on where you stopped, decodes on the graphics card, and is there for
@@ -70,6 +74,11 @@ your default browser (`--cookies-from-browser`; Surf, Firefox, Chrome,
 Chromium, Brave, Edge, Vivaldi, Opera and some made from Firefox), until Media
 closes. What you play is then played as you. A switch in its settings turns
 both uses of your browser off.
+
+What to skip comes from [SponsorBlock](https://sponsor.ajay.app), whose data its
+users make (CC BY-NC-SA 4.0). It gets the first four characters of the SHA-256
+of a video, and answers for every video that begins so, so it does not hear
+which one you play. With all of it off in Settings it is not asked at all.
 
 Changing a playlist sends what the scripts of youtube.com send (create, delete,
 add, remove, move, rename); there is no promise from YouTube that this stays
@@ -123,6 +132,7 @@ as it is.
 | `src/youtube.rs` | what YouTube answers: searching, channels, playlists |
 | `src/channel.rs` | the page of a channel |
 | `src/web.rs` | yt-dlp: the streams, chapters and subtitles of a page |
+| `src/sponsor.rs` | SponsorBlock: what to skip |
 | `src/history.rs` | what you viewed, and where you stopped |
 | `src/save.rs` | saving online videos, with [Downloads](https://github.com/MVDW-SplashOS/SplashDownloads) |
 | `src/prefs.rs` | the settings |

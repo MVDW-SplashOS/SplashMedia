@@ -40,6 +40,64 @@
       ]
     },
     {
+      "title": "Skip in YouTube Videos",
+      "description": "With the times other viewers marked, from SponsorBlock (sponsor.ajay.app). It is not told which video you play",
+      "settings": [
+        {
+          "key": "skip-sponsors",
+          "type": "switch",
+          "title": "Sponsors",
+          "subtitle": "Paid advertising by the maker",
+          "default": true
+        },
+        {
+          "key": "skip-self-promotion",
+          "type": "switch",
+          "title": "Self-Promotion",
+          "subtitle": "Their own shop, donations, other channels",
+          "default": false
+        },
+        {
+          "key": "skip-reminders",
+          "type": "switch",
+          "title": "Reminders to Subscribe",
+          "default": false
+        },
+        {
+          "key": "skip-intros",
+          "type": "switch",
+          "title": "Intros",
+          "default": false
+        },
+        {
+          "key": "skip-endings",
+          "type": "switch",
+          "title": "Endings and Credits",
+          "default": false
+        },
+        {
+          "key": "skip-previews",
+          "type": "switch",
+          "title": "Previews and Recaps",
+          "default": false
+        },
+        {
+          "key": "skip-non-music",
+          "type": "switch",
+          "title": "Parts Without Music",
+          "subtitle": "In music videos",
+          "default": false
+        },
+        {
+          "key": "skip-filler",
+          "type": "switch",
+          "title": "Filler",
+          "subtitle": "Jokes and sidetracks",
+          "default": false
+        }
+      ]
+    },
+    {
       "title": "Pictures",
       "settings": [
         {

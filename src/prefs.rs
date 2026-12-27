@@ -1,7 +1,7 @@
 //! What Settings › Apps › Media has: `data/settings/` declares it,
 //! Settings writes the changed values to a file, read here.
 
-use crate::APP_ID;
+use crate::{sponsor, APP_ID};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use serde_json::Value;
@@ -19,6 +19,8 @@ pub struct Prefs {
     pub audio_language: String,
     pub subtitle_language: String,
     pub subtitle_size: i64,
+    /// what SponsorBlock knows of a video, and is not played
+    pub skip: Vec<&'static sponsor::Kind>,
     /// seconds a picture stays in a slideshow
     pub slideshow: i64,
 }
@@ -43,6 +45,7 @@ pub fn read(path: &Path) -> Prefs {
         resume: get("resume").as_bool().unwrap_or(true),
         quality: text("quality"),
         cookies: get("browser-cookies").as_bool().unwrap_or(true),
+        skip: sponsor::KINDS.iter().filter(|k| get(k.key).as_bool().unwrap_or(false)).collect(),
         audio_language: text("audio-language"),
         subtitle_language: text("subtitle-language"),
         subtitle_size: get("subtitle-size").as_i64().unwrap_or(100).clamp(50, 300),
@@ -79,8 +82,13 @@ mod tests {
         let p = std::env::temp_dir().join(format!("splash-media-prefs-{}.json", std::process::id()));
         let d = read(&p);
         assert_eq!((d.gpu, d.resume, d.quality.as_str(), d.subtitle_size), (true, true, "1080", 100));
-        std::fs::write(&p, r#"{"gpu": false, "resume": "yes", "subtitle-size": 9000, "subtitle-language": " nl "}"#).unwrap();
+        let skips = |p: &Prefs| p.skip.iter().map(|k| k.category).collect::<Vec<_>>();
+        assert_eq!(skips(&d), ["sponsor"]);
+        // all of them can be chosen
+        assert!(sponsor::KINDS.iter().all(|k| DECLARED.contains(&format!("\"{}\"", k.key))));
+        std::fs::write(&p, r#"{"gpu": false, "resume": "yes", "subtitle-size": 9000, "subtitle-language": " nl ", "skip-sponsors": false, "skip-intros": true, "skip-filler": 1}"#).unwrap();
         let s = read(&p);
+        assert_eq!(skips(&s), ["intro"]);
         assert_eq!((s.gpu, s.resume, s.subtitle_size, s.subtitle_language.as_str()), (false, true, 300, "nl"));
         assert!(s.options().contains(&("sub-scale", "3".into())));
         let _ = std::fs::remove_file(p);

@@ -220,8 +220,9 @@ fn main() {
     settle(200);
     p.seek.set_direction(gtk::TextDirection::Ltr);
     p.marks.set_direction(gtk::TextDirection::Ltr);
-    let tip = glib::Object::new::<gtk::Tooltip>();
-    assert!(p.seek.emit_by_name::<bool>("query-tooltip", &[&50i32, &5i32, &false, &tip]));
+    touch::<gtk::EventControllerMotion>(&p.seek, "enter", &[&50f64, &5f64]);
+    assert!(p.bubble.is_visible() && Some(p.bubble.label().to_string()) == p.seek_words(50.0));
+    touch::<gtk::EventControllerMotion>(&p.seek, "leave", &[]);
     // a click: pause; two: full screen
     touch::<gtk::GestureClick>(&p.area, "released", &[&1i32, &5f64, &5f64]);
     until("a click pauses", || !p.now.borrow().playing);

@@ -4,7 +4,7 @@
 
 pub use adw::prelude::*;
 pub use gtk::{gdk, gio, glib};
-pub use splash_media::{account, channel, gui, history::{self, History, Kind}, home::{self, Card, Source, Spot, What}, image, library, lists, mpris, mpv, player, playlists::{self, Entry, Place, Playlist}, prefs, ui, viewer, web, youtube};
+pub use splash_media::{account, channel, gui, history::{self, History, Kind}, home::{self, Card, Source, Spot, What}, image, library, lists, mpris, mpv, player, playlists::{self, Entry, Place, Playlist}, prefs, sponsor, ui, viewer, web, youtube};
 pub use std::cell::{Cell, RefCell};
 pub use std::path::{Path, PathBuf};
 pub use std::process::Command;
@@ -212,6 +212,12 @@ if [ -f "$HOME/fail" ]; then
 fi
 # pictures
 case $last in https://yt3.test/*) cp "$HOME/Pictures/Trip/a 2.png" "$out"; exit ;; esac
+# SponsorBlock: 20 to 30, an intro at once after it, and of another video
+case $last in https://sponsor.ajay.app/api/skipSegments/*)
+  echo "$last" >> "$HOME/calls"
+  case $last in */fcf5\?*) echo '[{"videoID":"another","segments":[{"category":"sponsor","actionType":"skip","segment":[0,80]}]},{"videoID":"abcdefghi_9","segments":[{"category":"sponsor","actionType":"skip","segment":[22,30]},{"category":"intro","actionType":"skip","segment":[30.2,33]}]}]'; exit ;; esac
+  exit 22 ;;
+esac
 # without an account
 case "$jar$last" in https://www.youtube.com/youtubei/v1/*)
   b=$(cat); echo "public $b" >> "$HOME/calls"
@@ -335,7 +341,7 @@ pub fn stage() -> Stage {
         }
         let answer = if last.starts_with("ytsearch24:") {
             Ok(r#"{"entries":[{"url":"https://www.youtube.com/watch?v=1","title":"Online & Video","channel":"Somebody","duration":90},{"url":"https://www.youtube.com/watch?v=2","title":"Gone","channel":"Nobody","duration":61}]}"#.to_string())
-        } else if last.ends_with("v=1") || last.ends_with("v=3") {
+        } else if last.ends_with("v=1") || last.ends_with("v=3") || last.ends_with("abcdefghi_9") {
             Ok(format!(r#"{{"title":"Online & Video","url":"http://127.0.0.1:{port}/x.mkv","channel":"Somebody","channel_id":"UCchan","thumbnail":"https://yt3.test/v.jpg","http_headers":{{"User-Agent":"Agent","Referer":"https://site.test/"}},"chapters":[{{"start_time":0,"title":"One"}},{{"start_time":20,"title":"Two"}},{{"start_time":60,"title":"Three"}}],"subtitles":{{"de":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt","name":"German"}}]}},"automatic_captions":{{"en-orig":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt","name":"English"}}],"af":[{{"ext":"vtt","url":"http://127.0.0.1:{subtitles}/s.vtt"}}]}}}}"#))
         } else {
             Err("Video unavailable".to_string())

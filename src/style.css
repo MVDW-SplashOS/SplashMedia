@@ -13,7 +13,10 @@
 .signs.large { margin: 18px; padding: 6px 10px; }
 .cover.round { border-radius: 999px; }
 .more-coming { padding: 8px; border-radius: 999px; }
-.controls .small-button > button { min-width: 20px; min-height: 20px; padding: 0 3px; -gtk-icon-size: 14px; }
+.controls .chapter > button { min-height: 22px; padding: 0 8px; border-radius: 999px; -gtk-icon-size: 14px; }
+/* what is said does not cover the controls */
+.above-controls > toast { margin-bottom: 138px; }
+.bubble { background: rgb(0 0 0 / 0.8); color: white; border-radius: 8px; padding: 3px 8px; }
 .watched trough, .watched progress { min-height: 4px; border-radius: 0; }
 .watched trough { background: rgb(0 0 0 / 0.5); }
 .card-button { padding: 8px; border-radius: 18px; font-weight: inherit; }

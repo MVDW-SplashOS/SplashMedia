@@ -7,12 +7,13 @@ use crate::library;
 use crate::mpv::{Event, Mpv};
 use crate::playlists::Entry as Track;
 use crate::prefs::Prefs;
+use crate::sponsor::{self, Part};
 use crate::web::{self, Ask};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -85,8 +86,17 @@ pub struct Player {
     pub chapters_button: gtk::MenuButton,
     /// where the chapters start, and their names
     names: RefCell<Vec<(f64, String)>>,
-    /// the chapters in the seek bar
+    /// the chapter that plays, on the button with all of them
+    pub chapter: gtk::Label,
+    /// the chapters in the seek bar, and what is skipped
     pub marks: gtk::DrawingArea,
+    /// above the seek bar: the time below the pointer, and its chapter
+    pub bubble: gtk::Label,
+    bubble_timer: RefCell<Option<glib::SourceId>>,
+    /// what SponsorBlock knows of this video, and which of it is done with
+    pub parts: RefCell<Vec<Part>>,
+    skipped: RefCell<HashSet<usize>>,
+    skip_toast: RefCell<Option<adw::Toast>>,
     /// chapters and subtitles for this address, once it is open
     extras: RefCell<Option<(String, web::Extras)>>,
     prefs: RefCell<Prefs>,
@@ -180,8 +190,13 @@ impl Player {
         bar_with_marks.add_overlay(&marks);
         line.append(&bar_with_marks);
         line.append(&left);
-        let chapters_button = gtk::MenuButton::builder().icon_name("user-bookmarks-symbolic").tooltip_text("Chapters").css_classes(["circular", "flat", "small-button"]).direction(gtk::ArrowType::Up).valign(gtk::Align::Center).visible(false).build();
-        line.append(&chapters_button);
+        // the chapter that plays; pressed: all of them
+        let chapter = gtk::Label::builder().ellipsize(pango::EllipsizeMode::End).css_classes(["caption-heading"]).build();
+        let words = gtk::Box::builder().spacing(6).build();
+        words.append(&gtk::Image::from_icon_name("user-bookmarks-symbolic"));
+        words.append(&chapter);
+        let chapters_button = gtk::MenuButton::builder().child(&words).tooltip_text("Chapters").css_classes(["flat", "chapter"]).direction(gtk::ArrowType::Up).halign(gtk::Align::Start).visible(false).build();
+        let bubble = gtk::Label::builder().css_classes(["bubble", "caption-heading", "numeric"]).ellipsize(pango::EllipsizeMode::End).max_width_chars(48).halign(gtk::Align::Start).valign(gtk::Align::End).can_target(false).visible(false).build();
         let previous = round("media-skip-backward-symbolic", "Previous (Page Up)");
         let rewind = round("media-seek-backward-symbolic", "Back 10 Seconds (←)");
         let play = round("media-playback-start-symbolic", "Play (Space)");
@@ -240,6 +255,7 @@ impl Player {
         let buttons = gtk::CenterBox::builder().center_widget(&middle).end_widget(&end).build();
         // SplashAdwaita's glass; the rest of it is in style.css
         let panel = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).css_classes(["controls", "liquid-glass"]).build();
+        panel.append(&chapters_button);
         panel.append(&line);
         panel.append(&buttons);
         let clamp = adw::Clamp::builder().maximum_size(760).child(&panel).margin_start(12).margin_end(12).margin_bottom(12).build();
@@ -253,9 +269,11 @@ impl Player {
         over.add_overlay(&music);
         over.add_overlay(&busy);
         over.add_overlay(&controls);
+        over.add_overlay(&bubble);
         over.add_overlay(&still.bar);
         over.add_overlay(&header);
         let toasts = adw::ToastOverlay::new();
+        toasts.add_css_class("above-controls");
         toasts.set_child(Some(&over));
 
         // the playlist
@@ -274,7 +292,7 @@ impl Player {
         page.insert_action_group("player", Some(&actions));
         let p = Rc::new(Player {
             mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), still, controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, curtain, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
-            chapters, chapters_button, names: RefCell::default(), marks, extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), from: RefCell::default(), loading: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
+            chapters, chapters_button, names: RefCell::default(), chapter, marks, bubble, bubble_timer: RefCell::default(), parts: RefCell::default(), skipped: RefCell::default(), skip_toast: RefCell::default(), extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), from: RefCell::default(), loading: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
         });
         p.history.enabled.set(p.prefs.borrow().resume);
         p.make_actions();
@@ -395,6 +413,8 @@ impl Player {
     }
 
     pub fn seek_to(&self, seconds: f64) {
+        // somebody who goes to the middle of it wants to see it
+        self.show_part(|p| p.from < seconds && seconds < p.to);
         self.mpv.command(&["seek", &format!("{seconds:.3}"), "absolute"]);
     }
 
@@ -418,12 +438,69 @@ impl Player {
         self.seeked.replace(Some(Box::new(f)));
     }
 
-    pub fn set_prefs(&self, p: Prefs) {
+    pub fn set_prefs(self: &Rc<Self>, p: Prefs) {
+        let skip = self.prefs.borrow().skip != p.skip;
         for (k, v) in p.options() {
             self.mpv.set(k, &v);
         }
         self.history.enabled.set(p.resume);
         self.prefs.replace(p);
+        if skip {
+            self.find_parts();
+        }
+    }
+
+    /// Asks SponsorBlock about what plays.
+    fn find_parts(self: &Rc<Self>) {
+        self.parts.take();
+        self.skipped.take();
+        self.marks.queue_draw();
+        let address = self.now.borrow().uri.clone();
+        let skip = self.prefs.borrow().skip.clone();
+        let Some(id) = sponsor::video(&address).filter(|_| !skip.is_empty()).map(String::from) else { return };
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let asked = skip.clone();
+            let found = gio::spawn_blocking(move || sponsor::find(&id, &asked)).await.unwrap_or_default();
+            // another video, or other settings, by now
+            let Some(p) = me.upgrade().filter(|p| p.now.borrow().uri == address && p.prefs.borrow().skip == skip) else { return };
+            p.parts.replace(found);
+            p.marks.queue_draw();
+        });
+    }
+
+    /// Does not skip these.
+    fn show_part(&self, which: impl Fn(&Part) -> bool) {
+        let parts = self.parts.borrow();
+        self.skipped.borrow_mut().extend(parts.iter().enumerate().filter(|(_, p)| which(p)).map(|(i, _)| i));
+    }
+
+    /// Past what is not to be seen, once: whoever goes back to it sees it.
+    fn skip(self: &Rc<Self>, at: f64) {
+        let duration = self.now.borrow().duration;
+        if !self.now.borrow().playing || duration <= 0.0 {
+            return;
+        }
+        let found = sponsor::past(&self.parts.borrow(), |i| !self.skipped.borrow().contains(&i), at);
+        let Some((to, over)) = found else { return };
+        let mut names: Vec<&str> = Vec::new();
+        for i in &over {
+            let name = self.parts.borrow()[*i].kind.name;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        self.skipped.borrow_mut().extend(over);
+        self.mpv.command(&["seek", &format!("{:.3}", to.min(duration)), "absolute"]);
+        let toast = adw::Toast::builder().title(format!("Skipped: {}", names.join(", "))).button_label("Undo").timeout(5).priority(adw::ToastPriority::High).build();
+        let (me, address) = (Rc::downgrade(self), self.now.borrow().uri.clone());
+        toast.connect_button_clicked(move |_| {
+            if let Some(p) = me.upgrade().filter(|p| p.now.borrow().uri == address) {
+                p.mpv.command(&["seek", &format!("{at:.3}"), "absolute"]);
+            }
+        });
+        self.toasts.add_toast(toast.clone());
+        self.skip_toast.replace(Some(toast));
     }
 
     pub fn say(&self, text: &str) {
@@ -502,6 +579,10 @@ impl Player {
         // nothing of the one before in the seek bar
         self.property("chapter-list", Value::Null);
         self.property("duration", Value::Null);
+        if let Some(t) = self.skip_toast.take() {
+            t.dismiss();
+        }
+        self.find_parts();
         if !web::is_page(&address) {
             return self.mpv.go_on(id);
         }
@@ -608,6 +689,11 @@ impl Player {
             "time-pos" => {
                 if let Some(at) = v.as_f64().filter(|_| !self.loading.get()) {
                     let before = self.position.replace(at);
+                    // from the end to the start: it is repeated
+                    if at < 1.0 && before > self.now.borrow().duration - 2.0 {
+                        self.skipped.take();
+                    }
+                    self.skip(at);
                     if (before * 4.0).floor() != (at * 4.0).floor() {
                         self.show_time();
                     }
@@ -732,6 +818,7 @@ impl Player {
     fn show_title(&self) {
         let at = self.actions.action_state("chapter").and_then(|s| s.str()?.parse::<usize>().ok());
         let chapter = at.and_then(|i| self.names.borrow().get(i).map(|c| c.1.clone())).filter(|_| self.names.borrow().len() > 1).unwrap_or_default();
+        self.chapter.set_label(if chapter.is_empty() { "Chapters" } else { &chapter });
         let n = self.now.borrow();
         self.title.set_title(&n.title);
         self.title.set_subtitle(&[by(&n), chapter.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
@@ -873,7 +960,13 @@ impl Player {
         add("subtitles", s("no"), |p, v| p.mpv.set("sid", v));
         add("audio", s("no"), |p, v| p.mpv.set("aid", v));
         add("speed", s("1"), |p, v| p.mpv.set("speed", v));
-        add("chapter", s("-1"), |p, v| p.mpv.set("chapter", v));
+        add("chapter", s("-1"), |p, v| {
+            // chosen by name: it is played, whatever it is
+            if let Some((at, _)) = v.parse::<usize>().ok().and_then(|i| p.names.borrow().get(i).cloned()) {
+                p.show_part(|part| part.from <= at + 0.5 && at < part.to);
+            }
+            p.mpv.set("chapter", v);
+        });
         add("repeat", Some(false.to_variant()), |p, _| p.mpv.command(&["cycle-values", "loop-file", "inf", "no"]));
         add("repeat-list", Some(false.to_variant()), |p, _| p.mpv.command(&["cycle-values", "loop-playlist", "inf", "no"]));
         add("shuffle", None, |p, _| p.mpv.command(&["playlist-shuffle"]));
@@ -906,6 +999,7 @@ impl Player {
                 p.position.set(v);
                 p.show_time();
                 p.seek_to(v);
+                p.show_bubble(v);
             }
             glib::Propagation::Stop
         });
@@ -931,6 +1025,14 @@ impl Player {
             let d = p.now.borrow().duration;
             let (start, width) = Player::seek_line(&p.seek);
             let rtl = a.direction() == gtk::TextDirection::Rtl;
+            for part in p.parts.borrow().iter().filter(|p| p.from < d) {
+                let (a, b) = (part.from / d, (part.to / d).min(1.0));
+                let (a, b) = if rtl { (1.0 - b, 1.0 - a) } else { (a, b) };
+                let (r, g, bl) = part.kind.colour;
+                c.set_source_rgba(r, g, bl, 0.9);
+                c.rectangle(start + a * width, h as f64 / 2.0 - 2.0, ((b - a) * width).max(2.0), 4.0);
+                let _ = c.fill();
+            }
             for at in p.chapter_marks() {
                 let f = if rtl { 1.0 - at / d } else { at / d };
                 let (x, y) = (start + f * width, h as f64 / 2.0);
@@ -943,15 +1045,23 @@ impl Player {
                 let _ = c.fill();
             }
         });
-        self.seek.set_has_tooltip(true);
+        let hover = gtk::EventControllerMotion::new();
+        for signal in ["enter", "motion"] {
+            let me = Rc::downgrade(self);
+            hover.connect_local(signal, false, move |v| {
+                if let (Some(p), Ok(x)) = (me.upgrade(), v[1].get::<f64>()) {
+                    p.show_bubble(p.time_at(x));
+                }
+                None
+            });
+        }
         let me = Rc::downgrade(self);
-        self.seek.connect_query_tooltip(move |s, x, _, keyboard, tip| {
-            let words = me.upgrade().filter(|_| !keyboard).and_then(|p| p.seek_words(x as f64));
-            tip.set_text(words.as_deref());
-            // it goes along with the pointer
-            tip.set_tip_area(&gdk::Rectangle::new(x, 0, 1, s.height()));
-            words.is_some()
+        hover.connect_leave(move |_| {
+            if let Some(p) = me.upgrade() {
+                p.bubble.set_visible(false);
+            }
         });
+        self.seek.add_controller(hover);
 
         let motion = gtk::EventControllerMotion::new();
         let me = Rc::downgrade(self);
@@ -1003,16 +1113,54 @@ impl Player {
         self.names.borrow().iter().map(|c| c.0).filter(|at| *at > 0.0 && *at < d).collect()
     }
 
-    /// The time below a place in the seek bar, and its chapter.
-    pub fn seek_words(&self, x: f64) -> Option<String> {
+    /// The time below a place in the seek bar.
+    fn time_at(&self, x: f64) -> f64 {
         let d = self.now.borrow().duration;
         let (start, width) = Player::seek_line(&self.seek);
         let mut f = ((x - start) / width).clamp(0.0, 1.0);
         if self.seek.direction() == gtk::TextDirection::Rtl {
             f = 1.0 - f;
         }
-        let chapter = self.names.borrow().iter().rev().find(|c| c.0 <= f * d).map(|c| c.1.clone()).filter(|_| self.names.borrow().len() > 1);
-        (d > 0.0).then(|| [Some(clock(f * d)), chapter].into_iter().flatten().collect::<Vec<_>>().join(" · "))
+        f * d
+    }
+
+    /// That time, its chapter, and what is skipped there.
+    pub fn seek_words(&self, x: f64) -> Option<String> {
+        self.words_at(self.time_at(x))
+    }
+
+    fn words_at(&self, at: f64) -> Option<String> {
+        let chapter = self.names.borrow().iter().rev().find(|c| c.0 <= at).map(|c| c.1.clone()).filter(|_| self.names.borrow().len() > 1);
+        let part = self.parts.borrow().iter().find(|p| p.from <= at && at < p.to).map(|p| p.kind.name.to_string());
+        (self.now.borrow().duration > 0.0).then(|| [Some(clock(at)), chapter, part].into_iter().flatten().collect::<Vec<_>>().join(" · "))
+    }
+
+    /// Shows them above the seek bar, for as long as the pointer moves there or
+    /// the knob is held.
+    fn show_bubble(self: &Rc<Self>, at: f64) {
+        if let Some(t) = self.bubble_timer.take() {
+            t.remove();
+        }
+        let d = self.now.borrow().duration;
+        let (Some(words), Some(over)) = (self.words_at(at), self.bubble.parent()) else { return self.bubble.set_visible(false) };
+        let (start, width) = Player::seek_line(&self.seek);
+        let f = if self.seek.direction() == gtk::TextDirection::Rtl { 1.0 - at / d } else { at / d };
+        let Some(knob) = self.seek.compute_point(&over, &gtk::graphene::Point::new((start + f * width) as f32, 0.0)) else { return };
+        let Some(panel) = self.controls.child().and_then(|c| c.first_child()).and_then(|p| p.compute_bounds(&over)) else { return };
+        self.bubble.set_label(&words);
+        self.bubble.set_visible(true);
+        let wide = self.bubble.measure(gtk::Orientation::Horizontal, -1).1 - self.bubble.margin_start();
+        let left = (knob.x() as i32 - wide / 2).clamp(6, (over.width() - wide - 6).max(6));
+        self.bubble.set_margin_start(if self.bubble.direction() == gtk::TextDirection::Rtl { (over.width() - left - wide).max(6) } else { left });
+        self.bubble.set_margin_bottom((over.height() as f32 - panel.y()) as i32 + 6);
+        // a finger that is lifted leaves nothing behind
+        let me = Rc::downgrade(self);
+        self.bubble_timer.replace(Some(glib::timeout_add_local_once(Duration::from_secs(3), move || {
+            if let Some(p) = me.upgrade() {
+                p.bubble_timer.replace(None);
+                p.bubble.set_visible(false);
+            }
+        })));
     }
 
     /// Shows the controls, and hides them in a while.
@@ -1055,6 +1203,7 @@ impl Player {
         }
         self.controls.set_reveal_child(false);
         self.header.set_reveal_child(false);
+        self.bubble.set_visible(false);
         self.lift_subtitles(false);
         self.area.set_cursor(gdk::Cursor::from_name("none", None).as_ref());
     }
@@ -1090,7 +1239,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        if let Some(t) = self.timer.take() {
+        for t in [self.timer.take(), self.bubble_timer.take()].into_iter().flatten() {
             t.remove();
         }
     }

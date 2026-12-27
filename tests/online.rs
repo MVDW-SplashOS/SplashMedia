@@ -167,8 +167,63 @@ fn main() {
     assert_eq!(p.chapter_marks(), [20.0, 60.0]);
     assert!(p.seek_words(0.0).unwrap().ends_with("0:00 · One") && p.seek_words(9999.0).unwrap().ends_with(" · Three"));
     until("the second chapter", || p.position.get() >= 20.0 && state("chapter") == "1");
+    // which one it is stands above the seek bar, and below the pointer
+    until("its name", || p.chapter.label() == "Two" && p.chapter.is_mapped());
     p.poke();
+    touch::<gtk::EventControllerMotion>(&p.seek, "motion", &[&(p.seek.width() as f64 * 0.8), &5.0]);
+    assert!(p.bubble.is_visible() && p.bubble.label().ends_with(" · Three"), "{}", p.bubble.label());
     shot(&w.window, "chapters");
+    let (b, panel) = (p.bubble.compute_bounds(&p.page).unwrap(), p.controls.child().unwrap().first_child().unwrap().compute_bounds(&p.page).unwrap());
+    let at = p.seek.compute_point(&p.page, &gtk::graphene::Point::new(p.seek.width() as f32 * 0.8, 0.0)).unwrap();
+    assert!(b.y() + b.height() < panel.y() && b.y() + b.height() > panel.y() - 20.0, "{b:?} {panel:?}");
+    assert!((b.x() + b.width() / 2.0 - at.x()).abs() < 3.0, "{b:?} {at:?}");
+    // at the edge it stays in the window
+    w.window.set_default_size(360, 600);
+    settle(500);
+    touch::<gtk::EventControllerMotion>(&p.seek, "motion", &[&(p.seek.width() as f64), &5.0]);
+    settle(100);
+    let b = p.bubble.compute_bounds(&p.page).unwrap();
+    assert!(b.x() >= 0.0 && b.x() + b.width() <= p.page.width() as f32, "{b:?}");
+    shot(&w.window, "chapters-narrow");
+    touch::<gtk::EventControllerMotion>(&p.seek, "leave", &[]);
+    assert!(!p.bubble.is_visible());
+    w.window.set_default_size(1000, 700);
+
+    // what other viewers marked is not played
+    assert!(!s.called("skipSegments"), "that was no address of a real video");
+    p.open(&[online.uri.clone()]);
+    until("what to skip", || p.parts.borrow().len() == 1);
+    assert!(s.called("skipSegments/fcf5?actionType=skip&category=sponsor") && !s.called("abcdefghi_9|skipSegments") && !s.called("category=intro"));
+    until("it plays", || p.position.get() > 0.5 && p.now.borrow().uri == online.uri && p.chapters.n_items() == 3);
+    assert!(p.seek_words(p.seek.width() as f64 * 26.0 / 90.0).unwrap().ends_with(" · Two · Sponsor"));
+    p.seek_to(21.0);
+    until("the sponsor is skipped", || p.position.get() >= 30.0);
+    assert!(p.position.get() < 33.0 && says(p.toasts.upcast_ref(), "Skipped: Sponsor"));
+    p.poke();
+    shot(&w.window, "skipped");
+    // undone: it plays, to the end
+    every::<gtk::Button>(&p.toasts).into_iter().find(|b| b.label().as_deref() == Some("Undo")).unwrap().emit_clicked();
+    until("back in it", || p.position.get() < 24.0);
+    settle(1500);
+    assert!(p.position.get() < 28.0, "{}", p.position.get());
+    // the settings change: asked again, and two in a row go at once
+    std::fs::create_dir_all(prefs::path().parent().unwrap()).unwrap();
+    std::fs::write(prefs::path(), r#"{"skip-intros": true}"#).unwrap();
+    p.set_prefs(prefs::read(&prefs::path()));
+    until("the intro too", || p.parts.borrow().len() == 2);
+    until("past both", || p.position.get() >= 33.0);
+    assert!(says(p.toasts.upcast_ref(), "Skipped: Sponsor, Intro"));
+    // somebody who goes there on purpose sees it
+    p.set_prefs(prefs::Prefs { skip: vec![], ..prefs::read(&prefs::path()) });
+    assert!(p.parts.borrow().is_empty());
+    p.set_prefs(prefs::read(&prefs::path()));
+    until("known again", || p.parts.borrow().len() == 2);
+    p.seek_to(25.0);
+    until("in it", || p.position.get() < 28.0);
+    settle(1500);
+    assert!(p.position.get() < 28.5, "{}", p.position.get());
+    std::fs::remove_file(prefs::path()).unwrap();
+    p.set_prefs(prefs::read(&prefs::path()));
     assert!(w.window.lookup_action("channel").unwrap().is_enabled());
     gtk::prelude::WidgetExt::activate_action(&w.window, "win.channel", None).unwrap();
     until("its channel", || page() == "home" && w.nav.visible_page().is_some_and(|p| p.title() == "The Channel"));
