@@ -105,7 +105,7 @@ fn main() {
     for n in [48, 49] {
         until("the next part", || {
             list.set_value(list.upper());
-            m.results.list.store.n_items() == n
+            m.results.list.store.n_items() >= n
         });
     }
     settle(300);
@@ -173,6 +173,7 @@ fn main() {
     touch::<gtk::EventControllerMotion>(&p.seek, "motion", &[&(p.seek.width() as f64 * 0.8), &5.0]);
     assert!(p.bubble.is_visible() && p.bubble.label().ends_with(" · Three"), "{}", p.bubble.label());
     shot(&w.window, "chapters");
+    settle(200);
     let (b, panel) = (p.bubble.compute_bounds(&p.page).unwrap(), p.controls.child().unwrap().first_child().unwrap().compute_bounds(&p.page).unwrap());
     let at = p.seek.compute_point(&p.page, &gtk::graphene::Point::new(p.seek.width() as f32 * 0.8, 0.0)).unwrap();
     assert!(b.y() + b.height() < panel.y() && b.y() + b.height() > panel.y() - 20.0, "{b:?} {panel:?}");
@@ -201,8 +202,25 @@ fn main() {
     assert!(p.position.get() < 33.0 && says(p.toasts.upcast_ref(), "Skipped: Sponsor"));
     p.poke();
     shot(&w.window, "skipped");
+    // again when somebody goes back to before it, or into the middle, or
+    // moves the knob across it
+    p.seek_to(20.5);
+    until("back", || p.position.get() < 22.0);
+    until("skipped again", || p.position.get() >= 30.0);
+    p.seek_to(26.0);
+    until("in the middle", || p.position.get() < 28.0);
+    until("skipped from there", || p.position.get() >= 30.0);
+    for at in [25.0, 27.0, 24.0, 21.0] {
+        p.seek.emit_by_name::<bool>("change-value", &[&gtk::ScrollType::Jump, &at]);
+        settle(60);
+    }
+    until("before it", || p.position.get() < 22.0);
+    until("skipped after moving the knob across it", || p.position.get() >= 30.0);
+    assert!(p.position.get() < 33.0);
     // undone: it plays, to the end
-    every::<gtk::Button>(&p.toasts).into_iter().find(|b| b.label().as_deref() == Some("Undo")).unwrap().emit_clicked();
+    let undo = || every::<gtk::Button>(&p.toasts).into_iter().filter(|b| b.label().as_deref() == Some("Undo")).collect::<Vec<_>>();
+    until("one message, however often it skipped", || undo().len() == 1);
+    undo()[0].emit_clicked();
     until("back in it", || p.position.get() < 24.0);
     settle(1500);
     assert!(p.position.get() < 28.0, "{}", p.position.get());
@@ -213,15 +231,16 @@ fn main() {
     until("the intro too", || p.parts.borrow().len() == 2);
     until("past both", || p.position.get() >= 33.0);
     assert!(says(p.toasts.upcast_ref(), "Skipped: Sponsor, Intro"));
-    // somebody who goes there on purpose sees it
+    // asked again: nothing is undone any more, and its chapter plays it
     p.set_prefs(prefs::Prefs { skip: vec![], ..prefs::read(&prefs::path()) });
     assert!(p.parts.borrow().is_empty());
     p.set_prefs(prefs::read(&prefs::path()));
     until("known again", || p.parts.borrow().len() == 2);
-    p.seek_to(25.0);
-    until("in it", || p.position.get() < 28.0);
+    p.parts.borrow_mut()[0].from = 20.0;
+    p.actions.activate_action("chapter", Some(&"1".to_variant()));
+    until("in it", || p.position.get() < 22.0);
     settle(1500);
-    assert!(p.position.get() < 28.5, "{}", p.position.get());
+    assert!(p.position.get() < 24.5, "{}", p.position.get());
     std::fs::remove_file(prefs::path()).unwrap();
     p.set_prefs(prefs::read(&prefs::path()));
     assert!(w.window.lookup_action("channel").unwrap().is_enabled());

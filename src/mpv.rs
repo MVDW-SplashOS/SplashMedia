@@ -458,8 +458,12 @@ fn bound_framebuffer() -> c_int {
 mod tests {
     use super::*;
 
+    /// One at a time: both use GLib's main context, which has one owner.
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn values() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let m = Mpv::new(&[("vo", "null"), ("ao", "null"), ("idle", "yes")]).unwrap();
         m.set("volume", "42");
         assert_eq!(m.number("volume"), 42.0);
@@ -474,6 +478,7 @@ mod tests {
     #[test]
     fn what_mpv_does_not_know() {
         // told on stderr, and it goes on
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let m = Mpv::new(&[("vo", "null"), ("ao", "null"), ("idle", "yes"), ("no-such-option", "1")]).unwrap();
         m.command(&["no-such-command"]);
         m.set_chapters(&[(0.0, "One".into())]);

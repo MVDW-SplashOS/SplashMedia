@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Without the mouse moving, the controls go after this.
 const AWAY: Duration = Duration::from_millis(2500);
@@ -93,10 +93,14 @@ pub struct Player {
     /// above the seek bar: the time below the pointer, and its chapter
     pub bubble: gtk::Label,
     bubble_timer: RefCell<Option<glib::SourceId>>,
-    /// what SponsorBlock knows of this video, and which of it is done with
+    /// what SponsorBlock knows of this video, and which of it is played after all
     pub parts: RefCell<Vec<Part>>,
-    skipped: RefCell<HashSet<usize>>,
+    kept: RefCell<HashSet<usize>>,
     skip_toast: RefCell<Option<adw::Toast>>,
+    /// on the way past one of them: the position is still in it
+    skipping: Cell<bool>,
+    /// when somebody last moved to another place
+    moved: Cell<Option<Instant>>,
     /// chapters and subtitles for this address, once it is open
     extras: RefCell<Option<(String, web::Extras)>>,
     prefs: RefCell<Prefs>,
@@ -292,7 +296,7 @@ impl Player {
         page.insert_action_group("player", Some(&actions));
         let p = Rc::new(Player {
             mpv, page, area, history, now: RefCell::default(), position: Cell::new(0.0), still, controls, header, play, seek, volume, list, back, fullscreen, tracks, toasts, actions, title, music, cover, backdrop, note, curtain, music_title, music_artist, cover_of: RefCell::default(), busy, elapsed, left, previous, next, volume_button, menus,
-            chapters, chapters_button, names: RefCell::default(), chapter, marks, bubble, bubble_timer: RefCell::default(), parts: RefCell::default(), skipped: RefCell::default(), skip_toast: RefCell::default(), extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), from: RefCell::default(), loading: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
+            chapters, chapters_button, names: RefCell::default(), chapter, marks, bubble, bubble_timer: RefCell::default(), parts: RefCell::default(), kept: RefCell::default(), skip_toast: RefCell::default(), skipping: Cell::new(false), moved: Cell::new(None), extras: RefCell::default(), prefs: RefCell::new(prefs), ask, known: RefCell::default(), looking: RefCell::default(), quiet: Cell::new(false), from: RefCell::default(), loading: Cell::new(false), syncing: Cell::new(false), timer: RefCell::default(), pointer: Cell::new((-1.0, -1.0)), raised: Cell::new(100), changed: RefCell::default(), seeked: RefCell::default(), sized: RefCell::default(),
         });
         p.history.enabled.set(p.prefs.borrow().resume);
         p.make_actions();
@@ -413,12 +417,13 @@ impl Player {
     }
 
     pub fn seek_to(&self, seconds: f64) {
-        // somebody who goes to the middle of it wants to see it
-        self.show_part(|p| p.from < seconds && seconds < p.to);
+        self.moved.set(Some(Instant::now()));
+        self.skipping.set(false);
         self.mpv.command(&["seek", &format!("{seconds:.3}"), "absolute"]);
     }
 
     pub fn seek_by(self: &Rc<Self>, seconds: i32) {
+        self.skipping.set(false);
         self.mpv.command(&["seek", &seconds.to_string(), "relative"]);
         self.poke();
     }
@@ -453,7 +458,8 @@ impl Player {
     /// Asks SponsorBlock about what plays.
     fn find_parts(self: &Rc<Self>) {
         self.parts.take();
-        self.skipped.take();
+        self.kept.take();
+        self.skipping.set(false);
         self.marks.queue_draw();
         let address = self.now.borrow().uri.clone();
         let skip = self.prefs.borrow().skip.clone();
@@ -472,17 +478,22 @@ impl Player {
     /// Does not skip these.
     fn show_part(&self, which: impl Fn(&Part) -> bool) {
         let parts = self.parts.borrow();
-        self.skipped.borrow_mut().extend(parts.iter().enumerate().filter(|(_, p)| which(p)).map(|(i, _)| i));
+        self.kept.borrow_mut().extend(parts.iter().enumerate().filter(|(_, p)| which(p)).map(|(i, _)| i));
     }
 
-    /// Past what is not to be seen, once: whoever goes back to it sees it.
+    /// Past what is not to be seen, also when somebody goes there.
     fn skip(self: &Rc<Self>, at: f64) {
         let duration = self.now.borrow().duration;
-        if !self.now.borrow().playing || duration <= 0.0 {
+        // the knob is held, and may only pass it
+        let moving = self.moved.get().is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if !self.now.borrow().playing || duration <= 0.0 || moving {
             return;
         }
-        let found = sponsor::past(&self.parts.borrow(), |i| !self.skipped.borrow().contains(&i), at);
-        let Some((to, over)) = found else { return };
+        let found = sponsor::past(&self.parts.borrow(), |i| !self.kept.borrow().contains(&i), at);
+        let Some((to, over)) = found else { return self.skipping.set(false) };
+        if self.skipping.replace(true) {
+            return;
+        }
         let mut names: Vec<&str> = Vec::new();
         for i in &over {
             let name = self.parts.borrow()[*i].kind.name;
@@ -490,17 +501,21 @@ impl Player {
                 names.push(name);
             }
         }
-        self.skipped.borrow_mut().extend(over);
         self.mpv.command(&["seek", &format!("{:.3}", to.min(duration)), "absolute"]);
         let toast = adw::Toast::builder().title(format!("Skipped: {}", names.join(", "))).button_label("Undo").timeout(5).priority(adw::ToastPriority::High).build();
         let (me, address) = (Rc::downgrade(self), self.now.borrow().uri.clone());
         toast.connect_button_clicked(move |_| {
             if let Some(p) = me.upgrade().filter(|p| p.now.borrow().uri == address) {
+                p.kept.borrow_mut().extend(&over);
+                p.skipping.set(false);
                 p.mpv.command(&["seek", &format!("{at:.3}"), "absolute"]);
             }
         });
-        self.toasts.add_toast(toast.clone());
-        self.skip_toast.replace(Some(toast));
+        // instead of the one before: its Undo would go back further
+        if let Some(t) = self.skip_toast.replace(Some(toast.clone())) {
+            t.dismiss();
+        }
+        self.toasts.add_toast(toast);
     }
 
     pub fn say(&self, text: &str) {
@@ -689,10 +704,6 @@ impl Player {
             "time-pos" => {
                 if let Some(at) = v.as_f64().filter(|_| !self.loading.get()) {
                     let before = self.position.replace(at);
-                    // from the end to the start: it is repeated
-                    if at < 1.0 && before > self.now.borrow().duration - 2.0 {
-                        self.skipped.take();
-                    }
                     self.skip(at);
                     if (before * 4.0).floor() != (at * 4.0).floor() {
                         self.show_time();

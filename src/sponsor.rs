@@ -88,7 +88,8 @@ pub fn past(parts: &[Part], skip: impl Fn(usize) -> bool, at: f64) -> Option<(f6
     for (i, p) in parts.iter().enumerate().filter(|(i, _)| skip(*i)) {
         // (they are in order)
         let near = if over.is_empty() { at } else { to + 0.5 };
-        if p.from <= near && p.to > to {
+        // (a seek may end just before it)
+        if p.from <= near && p.to > to + 0.3 {
             to = p.to;
             over.push(i);
         }
@@ -129,6 +130,7 @@ mod tests {
         assert_eq!(past(&all, |_| true, 10.1), Some((30.0, vec![0, 2])));
         assert_eq!(past(&all, |i| i != 0, 13.0), Some((15.0, vec![1])));
         assert_eq!(past(&all, |_| true, 30.0), None);
+        assert_eq!(past(&all, |_| true, 29.9), None);
         assert_eq!(past(&all, |_| true, 55.0), Some((60.0, vec![3])));
         assert_eq!(past(&all, |i| i != 3, 55.0), None);
     }
