@@ -149,6 +149,10 @@ impl Player {
             ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("sub-auto", "fuzzy"), ("audio-client-name", "Media"),
             ("volume-max", "100"), ("image-display-duration", "inf"), ("audio-display", "no"), ("screenshot-directory", shots.as_str()), ("screenshot-template", "%F %P"),
         ];
+        // Only through the sound server. mpv's own list goes on to ALSA, which
+        // keeps the card for itself: every other program then stands still at
+        // its first sound. Without a server the video plays silently.
+        options.push(("ao", "pipewire,pulse"));
         options.extend(own.iter().map(|(k, v)| (*k, v.as_str())));
         options.extend(extra);
         let mpv = Mpv::new(&options)?;
